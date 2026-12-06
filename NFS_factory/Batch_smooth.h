@@ -25,13 +25,22 @@ using namespace std;
 #define OTHER_STAGE_PRIMES_ABOVE 2.5 //the smallest power of two with at most this many primes above it per norm on average;
 #define OTHER_STAGE_LARGE_PRIME_BITS 32 //and their cofactors split into two large primes of up to this many bits (see Batch_smooth),
 //or as many as the large prime bound of that side, if that is more;
-#define MAX_LARGE_PRIME_BITS 34 //The largest large prime bound (lpbr, lpba) of either side.
+#define MAX_LARGE_PRIME_BITS 38 //The largest large prime bound (lpbr, lpba) of either side: 2LP cofactors of up to 76 bits, split with two limbs.
 #define OTHER_STAGE_MAX_COFACTOR_BITS 128 //larger cofactors of up to this many bits are factored apart from the rest of the norm.
 #define MAX_OUTPUT_QUEUE 64 //Batches of relations found that can wait for the writer before the checks wait for it: the writer takes
 //them unevenly, a tree of the other side's norms at a time.
 #define OTHER_STAGE_LEVELS 18 //Levels of the tree of those norms: 2^17 of them at a time.
 #define OTHER_STAGE_PIPELINE 3 //Batches of those norms in progress at once, when the batches of the relations are checked in a pipeline.
 #define OTHER_STAGE_GPU_BYTES 1.5e9 //Memory of the GPU kept free for that check when the batches in progress are chosen (a tree is about 1 GB).
+//superroot without "superroot" in the polynomial file: on the GPU, for a prime product of at least this many bits (alim about 1e9 and
+//up for a quintic; with alim 2^32 - 1 and a prime product of 5 Gbit, 5 times as fast on an RTX 5090), in groups of SUPER_AUTO_GROUP
+//batches, with up to SUPER_MAX_PIPELINE batches in progress, and the largest tree (up to treelevels) that leaves room for
+//SUPER_GOOD_PIPELINE of them.
+#define SUPER_AUTO_MIN_BITS 1.2e9
+#define SUPER_AUTO_GROUP 16
+#define SUPER_MAX_PIPELINE 4
+#define SUPER_GOOD_PIPELINE 3 //at alim 2^32 - 1 on an RTX 4090: 20 levels with 4 batches 15 % faster than 21 with 2
+#define SUPER_GROUP_MAX_BITS 2147483648.0 //the roots of one tree over roots (Gpu_super: SUPER_MAX_BITS)
 #define DEFAULT_TREE_THREADS 2 //Threads of the trees of a pipeline (the trees option of the polynomial file).
 #define KEYS_TREE_THREADS 3 //The same with "format: keys", where the relations found are not factored, and the GPU has room for a third.
 
@@ -88,6 +97,9 @@ struct Batch_slot
 	vector<vector<unsigned long long>> item_found; //and in an other_stage, its prime factors.
 	vector<int> candidate_index; //3LP candidates of the batch, sent on after the batch is checked.
 	vector<mpz_class> candidate_cofactor;
+	//The fraction of the root from a Root_service (superroot), with the root it was computed for (Set_filling_fraction).
+	mpz_class root_fraction, expected_root;
+	bool has_fraction = false;
 };
 
 class Batch_smooth
@@ -107,7 +119,10 @@ public:
 	//mostly wait for the GPU), then the steps that must be done in the order of the batches (one thread), and the output (one
 	//thread), so that the output does not depend on the pipeline. The second stage always uses 1, and its relations are written by
 	//the writer of the first stage.
-	Batch_smooth(long long fblim, int lbp, int mfb, int max_bits_in_input, string filename, Polynomial* input_poly, int batch_checking_side, int print_limit, Polynomial* other_side_poly, bool rebuild_other_side, int max_tree_levels, tree_backend_kind backend, bool three_lp_stage = false, int pipeline = 1, int tree_threads = 0);
+	//super_root: groups of this many batches share one reduction of the prime product (Make_root_service), -1 to let the check
+	//choose (SUPER_AUTO_MIN_BITS), 0 for none; it is only planned for (Get_super_root), the caller makes the service.
+	//second_stage_later: a 3LP second stage is set up later (Set_three_lp_handling), which needs room on the GPU.
+	Batch_smooth(long long fblim, int lbp, int mfb, int max_bits_in_input, string filename, Polynomial* input_poly, int batch_checking_side, int print_limit, Polynomial* other_side_poly, bool rebuild_other_side, int max_tree_levels, tree_backend_kind backend, bool three_lp_stage = false, int pipeline = 1, int tree_threads = 0, int super_root = 0, bool second_stage_later = false);
 	~Batch_smooth(void);
 	void Finish(); //Check the remaining relations, and any 3LP candidates in the second stage. Call once, after the last relation.
 	bool Add_number(long long a_val, long long b_val, const char* relation_factor_list);
@@ -122,6 +137,15 @@ public:
 	long long Get_num_3lp_relations_found(); //by the 3LP second stage
 	long long Get_num_relations_checked(); //relations of the batches checked so far (not counting the second stage)
 	int Get_batch_size() { return num_relations_per_batch; }
+	//superroot: a Root_service for the batches of this check (GPU backend, first stage), or NULL; group batches share one reduction
+	//of the prime product. Set_filling_fraction gives the batch being filled the fraction of its root (see Run_trees), which must
+	//be set while the batch is empty (Filling_entries() == 0), with all its relations then added in the order they were given to
+	//the Root_service.
+	Root_service* Make_root_service(int group, int threads);
+	void Set_filling_fraction(mpz_srcptr fraction, mpz_srcptr root);
+	int Filling_entries() { return filling->entries; }
+	atomic<long long> roots_given{0}, roots_mismatched{0};
+	int slot_max_bits = 0; //max_bits_in_input of the trees
 	//Whether writing the relations found (or the 3LP candidates) failed. The batch done callback is then not called for that batch or
 	//any after it, so the read position that it reported last is that of the last batch that was written in full.
 	bool Output_failed() { return output_failed; }
@@ -129,6 +153,7 @@ public:
 	long long Get_candidate_bytes() { return candidate_bytes_written; }
 	int Get_tree_levels() { return tree_size; }
 	int Get_pipeline() { return (int)slots.size(); }
+	int Get_super_root() { return super_group; } //groups of the batches for superroot that the memory was planned for, 0 for none
 
 	//The read position of the next relations added (two numbers for the caller, such as file and record), which is given back
 	//by the batch done callback.
@@ -287,6 +312,7 @@ private:
 
 	//3LP handling.
 	bool three_lp_stage; //this object is the second stage.
+	int super_group = 0; //see Get_super_root
 	int three_lp_max_bits; //largest 3LP candidate, mfb if it is more than 2 lbp, otherwise 0 (no 3LP).
 	mpz_class three_lp_min; //smallest 3LP candidate, fblim^3.
 	Batch_smooth* second_stage;

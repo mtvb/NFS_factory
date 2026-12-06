@@ -8,6 +8,9 @@
 
 #include "Tree_backend.h"
 #include "ntt_gpu.h"
+#include "bigntt.cuh"
+#include <cooperative_groups.h>
+namespace cg = cooperative_groups;
 #include "Parallel.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,6 +19,11 @@
 #include <mutex>
 #include <condition_variable>
 #include <vector>
+#include <map>
+#include <deque>
+#include <thread>
+#include <memory>
+#include <chrono>
 
 static void gpu_start();
 
@@ -207,6 +215,130 @@ struct Gpu_number
 	}
 };
 
+//The large products of the root step (Gpu_root) with the NTT engine of gputf (bigntt.cuh): lengths of 2^13 to 2^27 limbs, beyond
+//the 2^24 coefficients of int_ntt (so that the root of a tree of more levels is not left to MPIR), and faster. One engine for the
+//process, used by one Gpu_root at a time (lock): the trees of a run share it, as they share the GPU. Its buffers are for products of
+//up to 2^nF limbs (Reserve); a larger product goes to int_ntt as before. The transform of a b with a key (Gpu_root::Multiply) is
+//kept for the next product with the same key, length and prime product (ctx).
+#define BIG_NTT_MIN_LOG 14 //products of fewer limbs than 2^BIG_NTT_MIN_LOG stay with int_ntt
+#define BIG_ADD_MIN_LIMBS (1 << 16) //sums of at least this many limbs in Gpu_root resolve their carries with a scan (Gpu_root::Add)
+//With the large NTT the chunked reduction of the prime product on the GPU is fast also for many parts (alim 2^32 - 1 with a tree of
+//21 levels: about 31 parts), so only a root very much smaller than the prime product is divided on the CPU.
+#define GPU_CHUNKED_REDUCTION_MAX_PARTS 1024
+namespace
+{
+__global__ void k_not_all_ones(const uint64_t* __restrict__ a, size_t n, int* __restrict__ flag)
+{
+	for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x)
+	{
+		if (a[i] != ~0ULL)
+		{
+			*flag = 1;
+		}
+	}
+}
+
+struct Big_engine
+{
+	std::mutex lock;
+	bigntt::ntt::Engine E;
+	int nF = 0;
+	uint32_t* T = nullptr; //the transform of b
+	uint32_t* K = nullptr; //the kept transform
+	long long key = -1;
+	int key_n = 0;
+	size_t key_nb = 0;
+	const void* key_ctx = nullptr;
+	int* flag = nullptr;
+
+	//The buffer for the kept transform, of the size of the others (lock held).
+	uint32_t* Kept()
+	{
+		if (K == nullptr)
+		{
+			CUDA_CHECK(cudaMalloc(&K, bigntt::ntt::Engine::tbytes(nF)));
+		}
+		return K;
+	}
+
+	//Buffers for products of up to 2^n limbs; call with lock held. Returns false if that is beyond the engine.
+	bool Reserve(int n)
+	{
+		if (n < bigntt::ntt::NMIN)
+		{
+			n = bigntt::ntt::NMIN;
+		}
+		if (n > bigntt::ntt::LGMAX)
+		{
+			return false;
+		}
+		if (n <= nF)
+		{
+			return true;
+		}
+		if (nF > 0)
+		{
+			CUDA_CHECK(cudaDeviceSynchronize());
+			E.release();
+			cudaFree(T);
+			cudaFree(K);
+			K = nullptr;
+		}
+		E.init(n);
+		CUDA_CHECK(cudaMalloc(&T, bigntt::ntt::Engine::tbytes(n)));
+		K = nullptr; //allocated by the first product with a key (Kept)
+		if (flag == nullptr)
+		{
+			CUDA_CHECK(cudaMalloc(&flag, sizeof(int)));
+		}
+		nF = n;
+		key = -1;
+		return true;
+	}
+};
+
+Big_engine& big_engine()
+{
+	static Big_engine engine;
+	return engine;
+}
+
+unsigned int grid_blocks(size_t n)
+{
+	const size_t blocks = (n + 255) / 256;
+	return (unsigned int)((blocks < 65536) ? ((blocks > 0) ? blocks : 1) : 65536);
+}
+
+int big_log(size_t limbs)
+{
+	int n = bigntt::ntt::NMIN;
+	while (((size_t)1 << n) < limbs)
+	{
+		n++;
+	}
+	return n;
+}
+}
+
+//The prime product on the GPU, one copy for each prime product (by its address and size) for all Gpu_roots of the process: with
+//alim 2^32 - 1 it has 5 Gbit (620 MB), once for each batch in progress before.
+static const Gpu_number* shared_prime_product(mpz_srcptr p)
+{
+	static std::mutex lock;
+	static std::map<std::pair<const void*, size_t>, std::unique_ptr<Gpu_number>> copies;
+	std::lock_guard<std::mutex> guard(lock);
+	std::unique_ptr<Gpu_number>& x = copies[std::make_pair((const void*)p, mpz_size(p))];
+	if (!x)
+	{
+		x.reset(new Gpu_number);
+		const size_t limbs = (mpz_size(p) > 0) ? mpz_size(p) : 1;
+		x->Resize(limbs);
+		CUDA_CHECK(cudaMemsetAsync(x->d, 0, limbs * sizeof(uint64_t), 0));
+		CUDA_CHECK(cudaMemcpy(x->d, p->_mp_d, mpz_size(p) * sizeof(uint64_t), cudaMemcpyHostToDevice));
+	}
+	return x.get();
+}
+
 #define ROOT_MAX_DEPTH 40 //of the Newton iteration, which halves the length down to INVERSE_EXACT_LIMBS
 #define ROOT_CACHE_ALIGN 18 //the grain in bits of the sizes for which the transform of the top of the prime product is kept
 #define PRIME_PRODUCT_KEY (1LL << 62) //the key of the transform of the prime product itself, kept by Gpu_root::Multiply
@@ -224,8 +356,12 @@ public:
 	//fraction = floor((P mod X) 2^precision / X), or one less, from X on the GPU (x_limbs limbs without leading zeros, bits
 	//bits) and the prime product P.
 	void Compute(Gpu_number& fraction, const uint64_t* X, size_t x_limbs, mp_bitcnt_t bits, mp_bitcnt_t precision, mpz_srcptr prime_product);
+	//The stream of all its work (default 0: the thread's default stream).
+	void Set_stream(cudaStream_t s) { stream = s; }
 
 private:
+	friend class Gpu_super;
+	cudaStream_t stream = 0;
 	void Newton_inverse(int depth, const uint64_t* a, size_t n);
 	const uint64_t* Floor_shift(Gpu_number& x, size_t limbs, bool negative, size_t& out_limbs);
 	void Barrett_reduce(Gpu_number& r, const uint64_t* a, size_t a_limbs, mp_bitcnt_t a_bits, const uint64_t* x, size_t x_limbs, mp_bitcnt_t e, mp_bitcnt_t bits,
@@ -234,6 +370,16 @@ private:
 	void Multiply(Gpu_number& out, const uint64_t* a, size_t a_limbs, const uint64_t* b, size_t b_limbs, long long b_key = -1);
 	mp_bitcnt_t Product_mod(Gpu_number& out, const uint64_t* y, size_t y_limbs, const uint64_t* x, size_t x_limbs, mp_bitcnt_t min_L);
 	void Multiply_kept(Gpu_number& out, const uint64_t* a, size_t a_limbs, const uint64_t* x, size_t x_limbs);
+	bool Big_multiply(Gpu_number& out, const uint64_t* a, size_t na, const uint64_t* b, size_t nb, long long key);
+	//Gpu_ntt::Add, with the carries of a large sum (BIG_ADD_MIN_LIMBS limbs or more) resolved by a scan (bigntt's Resolver) instead of
+	//k_carry, which is slow on numbers of millions of limbs (the root of a tree over roots).
+	void Add(uint64_t* out, size_t n, const uint64_t* a, size_t a_limbs, const uint64_t* b, size_t b_limbs, size_t b_offset, uint64_t b_value, bool subtract,
+		uint32_t* carry, cudaStream_t stream);
+	uint64_t* add_sum = NULL;
+	uint32_t* add_car = NULL;
+	size_t add_capacity = 0;
+	bigntt::Resolver add_resolver;
+	bool Big_product_mod(Gpu_number& out, const uint64_t* y, size_t ny, const uint64_t* x, size_t nx, int n);
 	bool y_transform_kept = false; //Y holds the transform of the x of the last Product_mod, with kept_plan
 	Ntt_plan kept_plan;
 	bool Transform_pair(const Ntt_plan& plan, const uint64_t* a, const uint64_t* b);
@@ -255,7 +401,8 @@ private:
 	long long cached_key;
 	Ntt_plan cached_plan;
 	Gpu_number level[ROOT_MAX_DEPTH]; //the inverses of the Newton iteration, of the whole root at 0
-	Gpu_number shifted, d, magnitude, product, remainder, part, quotient, temp, temp2, prime_product_gpu, truncated;
+	Gpu_number shifted, d, magnitude, product, remainder, part, quotient, temp, temp2, truncated;
+	const Gpu_number* pp = NULL; //the prime product on the GPU (shared_prime_product)
 	mpz_srcptr prime_product_host; //of prime_product_gpu
 	size_t prime_product_limbs;
 	std::vector<mp_limb_t> host_a, host_v;
@@ -277,6 +424,9 @@ Gpu_root::Gpu_root(Gpu_ntt* gpu)
 
 Gpu_root::~Gpu_root()
 {
+	cudaFree(add_sum);
+	cudaFree(add_car);
+	add_resolver.release();
 	cudaFree(words);
 	cudaFree(cached);
 	cudaFree(X);
@@ -286,7 +436,7 @@ Gpu_root::~Gpu_root()
 void Gpu_root::Zero(Gpu_number& x, size_t limbs)
 {
 	x.Resize(limbs);
-	CUDA_CHECK(cudaMemsetAsync(x.d, 0, x.n * sizeof(uint64_t), 0));
+	CUDA_CHECK(cudaMemsetAsync(x.d, 0, x.n * sizeof(uint64_t), stream));
 }
 
 void Gpu_root::To_mpz(mpz_ptr result, const uint64_t* a, size_t limbs)
@@ -295,7 +445,8 @@ void Gpu_root::To_mpz(mpz_ptr result, const uint64_t* a, size_t limbs)
 	{
 		mpz_realloc2(result, (limbs + 1) * GMP_LIMB_BITS);
 	}
-	CUDA_CHECK(cudaMemcpy(result->_mp_d, a, limbs * sizeof(uint64_t), cudaMemcpyDeviceToHost));
+	CUDA_CHECK(cudaMemcpyAsync(result->_mp_d, a, limbs * sizeof(uint64_t), cudaMemcpyDeviceToHost, stream));
+	CUDA_CHECK(cudaStreamSynchronize(stream));
 	while (limbs > 0 && result->_mp_d[limbs - 1] == 0)
 	{
 		limbs--;
@@ -307,27 +458,31 @@ void Gpu_root::From_mpz(Gpu_number& x, mpz_srcptr a, size_t min_limbs)
 {
 	const size_t limbs = mpz_size(a);
 	Zero(x, (limbs > min_limbs) ? limbs : min_limbs);
-	CUDA_CHECK(cudaMemcpy(x.d, a->_mp_d, limbs * sizeof(uint64_t), cudaMemcpyHostToDevice));
+	CUDA_CHECK(cudaMemcpyAsync(x.d, a->_mp_d, limbs * sizeof(uint64_t), cudaMemcpyHostToDevice, stream));
+	CUDA_CHECK(cudaStreamSynchronize(stream));
 }
 
 //The sizes of a and b: limbs and bits at words 0 and 1, and 2 and 3, also in host_words.
 void Gpu_root::Sizes(const uint64_t* a, size_t a_limbs, const uint64_t* b, size_t b_limbs)
 {
-	gpu->Size(a, a_limbs, words, words + 1, 0);
-	gpu->Size(b, b_limbs, words + 2, words + 3, 0);
-	CUDA_CHECK(cudaMemcpy(host_words, words, 4 * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+	gpu->Size(a, a_limbs, words, words + 1, stream);
+	gpu->Size(b, b_limbs, words + 2, words + 3, stream);
+	CUDA_CHECK(cudaMemcpyAsync(host_words, words, 4 * sizeof(uint32_t), cudaMemcpyDeviceToHost, stream));
+	CUDA_CHECK(cudaStreamSynchronize(stream));
 }
 
 mp_bitcnt_t Gpu_root::Bits(const uint64_t* a, size_t limbs)
 {
-	gpu->Size(a, limbs, words, words + 1, 0);
-	CUDA_CHECK(cudaMemcpy(host_words, words, 2 * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+	gpu->Size(a, limbs, words, words + 1, stream);
+	CUDA_CHECK(cudaMemcpyAsync(host_words, words, 2 * sizeof(uint32_t), cudaMemcpyDeviceToHost, stream));
+	CUDA_CHECK(cudaStreamSynchronize(stream));
 	return host_words[1];
 }
 
 uint32_t Gpu_root::Carry()
 {
-	CUDA_CHECK(cudaMemcpy(host_words + 6, words + 6, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+	CUDA_CHECK(cudaMemcpyAsync(host_words + 6, words + 6, sizeof(uint32_t), cudaMemcpyDeviceToHost, stream));
+	CUDA_CHECK(cudaStreamSynchronize(stream));
 	return host_words[6];
 }
 
@@ -345,8 +500,8 @@ bool Gpu_root::Transform_pair(const Ntt_plan& plan, const uint64_t* a, const uin
 	}
 	Gpu_level la = { const_cast<uint64_t*>(a), host_words[0], words, 1 };
 	Gpu_level lb = { const_cast<uint64_t*>(b), host_words[2], words + 2, 1 };
-	gpu->Forward(plan, la, X, 0);
-	gpu->Forward(plan, lb, Y, 0);
+	gpu->Forward(plan, la, X, stream);
+	gpu->Forward(plan, lb, Y, stream);
 	return true;
 }
 
@@ -359,6 +514,10 @@ void Gpu_root::Multiply(Gpu_number& out, const uint64_t* a, size_t a_limbs, cons
 	if (host_words[0] == 0 || host_words[2] == 0)
 	{
 		Zero(out, a_limbs + b_limbs);
+		return;
+	}
+	if (Big_multiply(out, a, host_words[0], b, host_words[2], b_key))
+	{
 		return;
 	}
 	if (!ntt_plan_product(plan, host_words[1], host_words[3]))
@@ -396,7 +555,7 @@ void Gpu_root::Multiply(Gpu_number& out, const uint64_t* a, size_t a_limbs, cons
 				CUDA_CHECK(cudaMalloc(&cached, cached_words * sizeof(uint32_t)));
 			}
 			Gpu_level lb = { const_cast<uint64_t*>(b), host_words[2], words + 2, 1 };
-			gpu->Forward(plan, lb, cached, 0);
+			gpu->Forward(plan, lb, cached, stream);
 			cached_key = b_key;
 			cached_plan = plan;
 		}
@@ -409,12 +568,12 @@ void Gpu_root::Multiply(Gpu_number& out, const uint64_t* a, size_t a_limbs, cons
 			CUDA_CHECK(cudaMalloc(&Y, transform_words * sizeof(uint32_t)));
 		}
 		Gpu_level la = { const_cast<uint64_t*>(a), host_words[0], words, 1 };
-		gpu->Forward(plan, la, X, 0);
-		gpu->Combine_products(plan, PRODUCTS_PLAIN, X, cached, X, 1, false, o, 0);
+		gpu->Forward(plan, la, X, stream);
+		gpu->Combine_products(plan, PRODUCTS_PLAIN, X, cached, X, 1, false, o, stream);
 		return;
 	}
 	Transform_pair(plan, a, b);
-	gpu->Combine_products(plan, PRODUCTS_PLAIN, X, Y, X, 1, false, o, 0);
+	gpu->Combine_products(plan, PRODUCTS_PLAIN, X, Y, X, 1, false, o, stream);
 }
 
 //out = y * x modulo 2^L - 1, from 0 to 2^L - 2, with the plan of Gpu_tree_products::Product_mod. Returns L. out must not be x or y.
@@ -423,6 +582,25 @@ mp_bitcnt_t Gpu_root::Product_mod(Gpu_number& out, const uint64_t* y, size_t y_l
 	Sizes(y, y_limbs, x, x_limbs);
 	Ntt_plan plan;
 	y_transform_kept = false;
+	{
+		//With the large NTT: L = 64 2^n, the smallest such at least min_L and the sizes of x and y.
+		mp_bitcnt_t need = min_L;
+		need = (host_words[1] > need) ? host_words[1] : need;
+		need = (host_words[3] > need) ? host_words[3] : need;
+		const int n = big_log((size_t)((need + GMP_LIMB_BITS - 1) / GMP_LIMB_BITS));
+		if (n >= BIG_NTT_MIN_LOG)
+		{
+			if (host_words[0] == 0 || host_words[2] == 0)
+			{
+				Zero(out, ((size_t)1 << n) + 2);
+				return (mp_bitcnt_t)GMP_LIMB_BITS << n;
+			}
+			if (Big_product_mod(out, y, host_words[0], x, host_words[2], n))
+			{
+				return (mp_bitcnt_t)GMP_LIMB_BITS << n;
+			}
+		}
+	}
 	if (!ntt_plan_cyclic(plan, min_L, host_words[1], host_words[3]))
 	{
 		To_mpz(host_x.get_mpz_t(), y, host_words[0]);
@@ -440,7 +618,7 @@ mp_bitcnt_t Gpu_root::Product_mod(Gpu_number& out, const uint64_t* y, size_t y_l
 	Transform_pair(plan, y, x);
 	out.Resize(Gpu_ntt::Combine_limbs(plan));
 	Gpu_level o = { out.d, out.n, words + 4, 1 };
-	gpu->Combine_products(plan, PRODUCTS_PLAIN, X, Y, X, 1, true, o, 0);
+	gpu->Combine_products(plan, PRODUCTS_PLAIN, X, Y, X, 1, true, o, stream);
 	//The transform of x stays in Y, for Multiply_kept.
 	y_transform_kept = true;
 	kept_plan = plan;
@@ -459,12 +637,81 @@ void Gpu_root::Multiply_kept(Gpu_number& out, const uint64_t* a, size_t a_limbs,
 			out.Resize(Gpu_ntt::Combine_limbs(kept_plan));
 			Gpu_level o = { out.d, out.n, words + 4, 1 };
 			Gpu_level la = { const_cast<uint64_t*>(a), host_words[0], words, 1 };
-			gpu->Forward(kept_plan, la, X, 0);
-			gpu->Combine_products(kept_plan, PRODUCTS_PLAIN, X, Y, X, 1, false, o, 0);
+			gpu->Forward(kept_plan, la, X, stream);
+			gpu->Combine_products(kept_plan, PRODUCTS_PLAIN, X, Y, X, 1, false, o, stream);
 			return;
 		}
 	}
 	Multiply(out, a, a_limbs, x, x_limbs);
+}
+
+//out = a * b with the large NTT (na, nb: the limbs without leading zeros), in na + nb + 1 limbs, the top one 0 (Floor_shift needs
+//it). Returns false, and leaves the product to int_ntt, below BIG_NTT_MIN_LOG or beyond the engine's buffers.
+bool Gpu_root::Big_multiply(Gpu_number& out, const uint64_t* a, size_t na, const uint64_t* b, size_t nb, long long key)
+{
+	const int n = big_log(na + nb);
+	if (n < BIG_NTT_MIN_LOG)
+	{
+		return false;
+	}
+	Big_engine& g = big_engine();
+	std::lock_guard<std::mutex> guard(g.lock);
+	if (n > g.nF && !g.Reserve(n))
+	{
+		return false;
+	}
+	out.Resize(na + nb + 1);
+	const uint32_t* t = g.T;
+	if (key >= 0)
+	{
+		if (!(g.K != nullptr && g.key == key && g.key_n == n && g.key_nb == nb && g.key_ctx == (const void*)prime_product_host))
+		{
+			g.E.fwd(b, (long)nb, bigntt::NOF, n, g.Kept(), stream);
+			g.key = key;
+			g.key_n = n;
+			g.key_nb = nb;
+			g.key_ctx = prime_product_host;
+		}
+		t = g.K;
+	}
+	else
+	{
+		g.E.fwd(b, (long)nb, bigntt::NOF, n, g.T, stream);
+	}
+	g.E.mul(a, (long)na, bigntt::NOF, t, n, out.d, (long)(na + nb), false, stream);
+	CUDA_CHECK(cudaMemsetAsync(out.d + na + nb, 0, sizeof(uint64_t), stream));
+	CUDA_CHECK(cudaStreamSynchronize(stream));
+	return true;
+}
+
+//out = y * x modulo 2^L - 1, L = 64 2^n, from 0 to 2^L - 2, in 2^n + 2 limbs (the top two 0), with the large NTT. y and x (ny, nx
+//limbs without leading zeros) are less than 2^L.
+bool Gpu_root::Big_product_mod(Gpu_number& out, const uint64_t* y, size_t ny, const uint64_t* x, size_t nx, int n)
+{
+	Big_engine& g = big_engine();
+	std::lock_guard<std::mutex> guard(g.lock);
+	if (n > g.nF && !g.Reserve(n))
+	{
+		return false;
+	}
+	const size_t m = (size_t)1 << n;
+	out.Resize(m + 2);
+	g.E.fwd(x, (long)nx, bigntt::NOF, n, g.T, stream);
+	g.E.mul(y, (long)ny, bigntt::NOF, g.T, n, out.d, (long)m, true, stream);
+	CUDA_CHECK(cudaMemsetAsync(out.d + m, 0, 2 * sizeof(uint64_t), stream));
+	//The end-around carry can leave 2^L - 1 for 0.
+	CUDA_CHECK(cudaMemsetAsync(g.flag, 0, sizeof(int), stream));
+	k_not_all_ones<<<grid_blocks(m), 256, 0, stream>>>(out.d, m, g.flag);
+	CUDA_CHECK(cudaGetLastError());
+	int not_all_ones = 0;
+	CUDA_CHECK(cudaMemcpyAsync(&not_all_ones, g.flag, sizeof(int), cudaMemcpyDeviceToHost, stream));
+	CUDA_CHECK(cudaStreamSynchronize(stream));
+	if (!not_all_ones)
+	{
+		CUDA_CHECK(cudaMemsetAsync(out.d, 0, m * sizeof(uint64_t), stream));
+		CUDA_CHECK(cudaStreamSynchronize(stream));
+	}
+	return true;
 }
 
 //The inverse of the n limbs at a (top bit set) as Tree_products::Newton_inverse, into level[depth]: an approximation of
@@ -481,12 +728,14 @@ void Gpu_root::Newton_inverse(int depth, const uint64_t* a, size_t n)
 	{
 		host_a.resize(n);
 		host_v.resize(n + 2);
-		CUDA_CHECK(cudaMemcpy(host_a.data(), a, n * sizeof(uint64_t), cudaMemcpyDeviceToHost));
+		CUDA_CHECK(cudaMemcpyAsync(host_a.data(), a, n * sizeof(uint64_t), cudaMemcpyDeviceToHost, stream));
+		CUDA_CHECK(cudaStreamSynchronize(stream));
 		mpn_invert(host_v.data(), host_a.data(), n);
 		host_v[n] = 1;
 		host_v[n + 1] = 0;
 		v.Resize(n + 2);
-		CUDA_CHECK(cudaMemcpy(v.d, host_v.data(), (n + 2) * sizeof(uint64_t), cudaMemcpyHostToDevice));
+		CUDA_CHECK(cudaMemcpyAsync(v.d, host_v.data(), (n + 2) * sizeof(uint64_t), cudaMemcpyHostToDevice, stream));
+		CUDA_CHECK(cudaStreamSynchronize(stream));
 		return;
 	}
 
@@ -499,11 +748,11 @@ void Gpu_root::Newton_inverse(int depth, const uint64_t* a, size_t n)
 	//(of about n + 1 limbs), and the transform of v_h is used for both. D is exact for any L of at least n + 2 limbs.
 	const mp_bitcnt_t L = Product_mod(d, a, n, v_h.d, v_h.n, GMP_LIMB_BITS * (n + 4));
 	const mp_bitcnt_t k = (GMP_LIMB_BITS * (n + h)) % L;
-	gpu->Add(d.d, d.n, d.d, d.n, NULL, 0, (size_t)(k / 64), 1ULL << (k % 64), true, words + 6, 0);
+	Add(d.d, d.n, d.d, d.n, NULL, 0, (size_t)(k / 64), 1ULL << (k % 64), true, words + 6, stream);
 	if (Carry())
 	{
-		gpu->Add(d.d, d.n, d.d, d.n, NULL, 0, (size_t)(L / 64), 1ULL << (L % 64), false, NULL, 0);
-		gpu->Add(d.d, d.n, d.d, d.n, NULL, 0, 0, 1, true, NULL, 0);
+		Add(d.d, d.n, d.d, d.n, NULL, 0, (size_t)(L / 64), 1ULL << (L % 64), false, NULL, stream);
+		Add(d.d, d.n, d.d, d.n, NULL, 0, 0, 1, true, NULL, stream);
 	}
 	const bool negative = Bits(d.d, d.n) >= L;
 	Gpu_number* D = &d;
@@ -511,7 +760,7 @@ void Gpu_root::Newton_inverse(int depth, const uint64_t* a, size_t n)
 	{
 		//|D| = 2^L - 1 - d
 		magnitude.Resize(d.n);
-		gpu->Shift(magnitude.d, magnitude.n, d.d, d.n, 0, L, true, 0);
+		gpu->Shift(magnitude.d, magnitude.n, d.d, d.n, 0, L, true, stream);
 		D = &magnitude;
 	}
 
@@ -524,8 +773,8 @@ void Gpu_root::Newton_inverse(int depth, const uint64_t* a, size_t n)
 	//v = v_h B^(n - h) - D v_h / B^(2h)
 	Zero(v, n + 2);
 	const size_t copy = (v_h.n < h + 2) ? v_h.n : h + 2;
-	CUDA_CHECK(cudaMemcpyAsync(v.d + (n - h), v_h.d, copy * sizeof(uint64_t), cudaMemcpyDeviceToDevice, 0));
-	gpu->Add(v.d, v.n, v.d, v.n, d3, (d3_limbs < v.n) ? d3_limbs : v.n, 0, 0, !negative, NULL, 0);
+	CUDA_CHECK(cudaMemcpyAsync(v.d + (n - h), v_h.d, copy * sizeof(uint64_t), cudaMemcpyDeviceToDevice, stream));
+	Add(v.d, v.n, v.d, v.n, d3, (d3_limbs < v.n) ? d3_limbs : v.n, 0, 0, !negative, NULL, stream);
 }
 
 //The magnitude of floor(D / B^limbs) for D = x or D = -x, as limbs at the returned pointer: x / B^limbs for x, and
@@ -548,13 +797,13 @@ const uint64_t* Gpu_root::Floor_shift(Gpu_number& x, size_t limbs, bool negative
 	}
 	if (negative)
 	{
-		gpu->Add(x.d, x.n, x.d, x.n, NULL, 0, 0, 1, true, NULL, 0);
+		Add(x.d, x.n, x.d, x.n, NULL, 0, 0, 1, true, NULL, stream);
 	}
 	uint64_t* result = x.d + limbs;
 	out_limbs = x.n - limbs;
 	if (negative)
 	{
-		gpu->Add(result, out_limbs, result, out_limbs, NULL, 0, 0, 1, false, NULL, 0);
+		Add(result, out_limbs, result, out_limbs, NULL, 0, 0, 1, false, NULL, stream);
 	}
 	return result;
 }
@@ -564,21 +813,21 @@ void Gpu_root::Mod_2expm1(Gpu_number& result, const uint64_t* a, size_t a_limbs,
 {
 	const size_t L_limbs = (size_t)(L / 64) + 2;
 	Zero(result, (a_limbs > L_limbs) ? a_limbs : L_limbs);
-	CUDA_CHECK(cudaMemcpyAsync(result.d, a, a_limbs * sizeof(uint64_t), cudaMemcpyDeviceToDevice, 0));
+	CUDA_CHECK(cudaMemcpyAsync(result.d, a, a_limbs * sizeof(uint64_t), cudaMemcpyDeviceToDevice, stream));
 	while (Bits(result.d, result.n) > L)
 	{
 		const size_t n = result.n;
 		temp.Resize(n);
 		temp2.Resize(n);
-		gpu->Shift(temp.d, n, result.d, n, (long long)L, 0, false, 0);
-		gpu->Shift(temp2.d, n, result.d, n, 0, L, false, 0);
-		gpu->Add(result.d, n, temp2.d, n, temp.d, n, 0, 0, false, NULL, 0);
+		gpu->Shift(temp.d, n, result.d, n, (long long)L, 0, false, stream);
+		gpu->Shift(temp2.d, n, result.d, n, 0, L, false, stream);
+		Add(result.d, n, temp2.d, n, temp.d, n, 0, 0, false, NULL, stream);
 	}
 	temp.Resize(result.n);
-	gpu->Add(temp.d, temp.n, result.d, result.n, NULL, 0, 0, 1, false, NULL, 0);
+	Add(temp.d, temp.n, result.d, result.n, NULL, 0, 0, 1, false, NULL, stream);
 	if (Bits(temp.d, temp.n) > L)
 	{
-		CUDA_CHECK(cudaMemsetAsync(result.d, 0, result.n * sizeof(uint64_t), 0));
+		CUDA_CHECK(cudaMemsetAsync(result.d, 0, result.n * sizeof(uint64_t), stream));
 	}
 }
 
@@ -592,7 +841,7 @@ void Gpu_root::Barrett_reduce(Gpu_number& r, const uint64_t* a, size_t a_limbs, 
 	if (a_bits < bits)
 	{
 		Zero(r, a_limbs + 1);
-		CUDA_CHECK(cudaMemcpyAsync(r.d, a, a_limbs * sizeof(uint64_t), cudaMemcpyDeviceToDevice, 0));
+		CUDA_CHECK(cudaMemcpyAsync(r.d, a, a_limbs * sizeof(uint64_t), cudaMemcpyDeviceToDevice, stream));
 		return;
 	}
 
@@ -602,23 +851,23 @@ void Gpu_root::Barrett_reduce(Gpu_number& r, const uint64_t* a, size_t a_limbs, 
 	const mp_bitcnt_t extra = constant_a ? (bits - 1) & (((mp_bitcnt_t)1 << ROOT_CACHE_ALIGN) - 1) : 0;
 	const mp_bitcnt_t v_shift = e - 2 * bits + cut, a_shift = bits - 1 - extra, q_shift = bits + 1 - cut + extra;
 	quotient.Resize((V.n > v_shift / 64 + 1) ? V.n - v_shift / 64 : 1);
-	gpu->Shift(quotient.d, quotient.n, V.d, V.n, (long long)v_shift, 0, false, 0);
+	gpu->Shift(quotient.d, quotient.n, V.d, V.n, (long long)v_shift, 0, false, stream);
 	temp.Resize((a_limbs > a_shift / 64 + 1) ? a_limbs - a_shift / 64 : 1);
-	gpu->Shift(temp.d, temp.n, a, a_limbs, (long long)a_shift, 0, false, 0);
+	gpu->Shift(temp.d, temp.n, a, a_limbs, (long long)a_shift, 0, false, stream);
 	Multiply(product, quotient.d, quotient.n, temp.d, temp.n, constant_a ? (long long)a_shift : -1);
 	quotient.Resize((product.n > q_shift / 64 + 1) ? product.n - q_shift / 64 : 1);
-	gpu->Shift(quotient.d, quotient.n, product.d, product.n, (long long)q_shift, 0, false, 0);
+	gpu->Shift(quotient.d, quotient.n, product.d, product.n, (long long)q_shift, 0, false, stream);
 
 	//r = a - q x modulo 2^L - 1
 	const mp_bitcnt_t L = Product_mod(product, quotient.d, quotient.n, x, x_limbs, bits + 3);
 	Mod_2expm1(part, a, a_limbs, L);
 	const size_t n = (part.n > product.n) ? part.n : product.n;
 	r.Resize(n);
-	gpu->Add(r.d, n, part.d, part.n, product.d, product.n, 0, 0, true, words + 6, 0);
+	Add(r.d, n, part.d, part.n, product.d, product.n, 0, 0, true, words + 6, stream);
 	if (Carry())
 	{
-		gpu->Add(r.d, n, r.d, n, NULL, 0, (size_t)(L / 64), 1ULL << (L % 64), false, NULL, 0);
-		gpu->Add(r.d, n, r.d, n, NULL, 0, 0, 1, true, NULL, 0);
+		Add(r.d, n, r.d, n, NULL, 0, (size_t)(L / 64), 1ULL << (L % 64), false, NULL, stream);
+		Add(r.d, n, r.d, n, NULL, 0, 0, 1, true, NULL, stream);
 	}
 	for (int i = 0;; i++)
 	{
@@ -628,7 +877,7 @@ void Gpu_root::Barrett_reduce(Gpu_number& r, const uint64_t* a, size_t a_limbs, 
 			exit(3);
 		}
 		temp.Resize(n);
-		gpu->Add(temp.d, n, r.d, n, x, x_limbs, 0, 0, true, words + 6, 0);
+		Add(temp.d, n, r.d, n, x, x_limbs, 0, 0, true, words + 6, stream);
 		if (Carry())
 		{
 			break; //r < x
@@ -645,8 +894,8 @@ void Gpu_root::Compute(Gpu_number& fraction, const uint64_t* X, size_t x_limbs, 
 	{
 		const size_t kept_limbs = x_limbs - (size_t)(truncation / GMP_LIMB_BITS);
 		truncated.Resize(kept_limbs + 1);
-		gpu->Shift(truncated.d, truncated.n, X, x_limbs, (long long)truncation, 0, false, 0);
-		gpu->Add(truncated.d, truncated.n, truncated.d, truncated.n, NULL, 0, 0, 1, false, NULL, 0);
+		gpu->Shift(truncated.d, truncated.n, X, x_limbs, (long long)truncation, 0, false, stream);
+		Add(truncated.d, truncated.n, truncated.d, truncated.n, NULL, 0, 0, 1, false, NULL, stream);
 		Sizes(truncated.d, truncated.n, truncated.d, truncated.n);
 		//The truncated root is not truncated again: its size leaves less than ROOT_MIN_TRUNCATION bits to leave out.
 		Compute(fraction, truncated.d, host_words[0], host_words[1], precision - truncation, prime_product);
@@ -654,26 +903,37 @@ void Gpu_root::Compute(Gpu_number& fraction, const uint64_t* X, size_t x_limbs, 
 	}
 	const size_t limbs = x_limbs;
 	const mp_bitcnt_t normalize = limbs * GMP_LIMB_BITS - bits;
+	{
+		//The large NTT for products of up to about twice the root (the Newton iteration, the Barrett reduction, the scaling).
+		Big_engine& g = big_engine();
+		std::lock_guard<std::mutex> guard(g.lock);
+		const int n = big_log(2 * limbs + 64);
+		if (n >= BIG_NTT_MIN_LOG && n > g.nF)
+		{
+			g.Reserve(n);
+		}
+	}
 
 	//V, the inverse of the root shifted to fill limbs + 1 limbs, as in Cpu_tree_backend::Scaled_root.
 	shifted.Resize(limbs + 1);
-	gpu->Shift(shifted.d, shifted.n, X, x_limbs, -(long long)(normalize + GMP_LIMB_BITS), 0, false, 0);
+	gpu->Shift(shifted.d, shifted.n, X, x_limbs, -(long long)(normalize + GMP_LIMB_BITS), 0, false, stream);
 	Newton_inverse(0, shifted.d, limbs + 1);
 	if (limbs + 1 > INVERSE_EXACT_LIMBS)
 	{
-		gpu->Add(level[0].d, level[0].n, level[0].d, level[0].n, NULL, 0, 0, INVERSE_MARGIN, true, NULL, 0);
+		Add(level[0].d, level[0].n, level[0].d, level[0].n, NULL, 0, 0, INVERSE_MARGIN, true, NULL, stream);
 	}
 	const mp_bitcnt_t e = 128 * limbs + GMP_LIMB_BITS - normalize;
 
-	//The prime product is copied to the GPU once.
+	//The prime product is copied to the GPU once, for all Gpu_roots of the process (shared_prime_product).
 	const size_t p_limbs = mpz_size(prime_product);
 	if (prime_product_host != prime_product || prime_product_limbs != p_limbs)
 	{
-		From_mpz(prime_product_gpu, prime_product, 1);
+		pp = shared_prime_product(prime_product);
 		prime_product_host = prime_product;
 		prime_product_limbs = p_limbs;
 		cached_key = -1;
 	}
+	const Gpu_number& prime_product_gpu = *pp;
 	const mp_bitcnt_t product_size = mpz_sizeinbase(prime_product, 2);
 
 	if (product_size < bits)
@@ -684,7 +944,7 @@ void Gpu_root::Compute(Gpu_number& fraction, const uint64_t* X, size_t x_limbs, 
 	{
 		Barrett_reduce(remainder, prime_product_gpu.d, prime_product_gpu.n, product_size, X, x_limbs, e, bits, true);
 	}
-	else if (product_size / CHUNKED_REDUCTION_MAX_PARTS >= bits)
+	else if (product_size / GPU_CHUNKED_REDUCTION_MAX_PARTS >= bits)
 	{
 		//A root much smaller than the prime product (a batch of few relations, at the end of a file or of a second stage): the
 		//reduction below would take a part of the size of the root at a time, each with tens of kernel launches. The remainder is
@@ -707,9 +967,9 @@ void Gpu_root::Compute(Gpu_number& fraction, const uint64_t* X, size_t x_limbs, 
 			const size_t n = remainder.n + (size_t)(size / 64) + 2;
 			d.Resize(n);
 			temp2.Resize(n);
-			gpu->Shift(d.d, n, remainder.d, remainder.n, -(long long)size, 0, false, 0);
-			gpu->Shift(temp2.d, n, prime_product_gpu.d, prime_product_gpu.n, (long long)position, size, false, 0);
-			gpu->Add(d.d, n, d.d, n, temp2.d, n, 0, 0, false, NULL, 0);
+			gpu->Shift(d.d, n, remainder.d, remainder.n, -(long long)size, 0, false, stream);
+			gpu->Shift(temp2.d, n, prime_product_gpu.d, prime_product_gpu.n, (long long)position, size, false, stream);
+			Add(d.d, n, d.d, n, temp2.d, n, 0, 0, false, NULL, stream);
 			Barrett_reduce(remainder, d.d, d.n, Bits(d.d, d.n), X, x_limbs, e, bits);
 		}
 	}
@@ -725,7 +985,74 @@ void Gpu_root::Compute(Gpu_number& fraction, const uint64_t* X, size_t x_limbs, 
 		Multiply(product, remainder.d, remainder.n, level[0].d, level[0].n);
 	}
 	fraction.Resize((size_t)((precision + 63) / 64) + 1);
-	gpu->Shift(fraction.d, fraction.n, product.d, product.n, (long long)(e - precision), 0, false, 0);
+	gpu->Shift(fraction.d, fraction.n, product.d, product.n, (long long)(e - precision), 0, false, stream);
+}
+
+__global__ void k_big_add(uint64_t* __restrict__ sum, uint32_t* __restrict__ car, size_t n, const uint64_t* __restrict__ a, size_t a_limbs,
+	const uint64_t* __restrict__ b, size_t b_limbs, size_t b_offset, uint64_t b_value, int subtract)
+{
+	for (size_t j = (size_t)blockIdx.x * blockDim.x + threadIdx.x; j <= n; j += (size_t)gridDim.x * blockDim.x)
+	{
+		if (j == n)
+		{
+			sum[n] = 0;
+			car[n] = 0;
+			continue;
+		}
+		const uint64_t A = (a != NULL && j < a_limbs) ? a[j] : 0;
+		uint64_t B = (b != NULL) ? ((j >= b_offset && j - b_offset < b_limbs) ? b[j - b_offset] : 0) : ((j == b_offset) ? b_value : 0);
+		if (subtract)
+		{
+			B = ~B;
+		}
+		uint64_t x = A + B;
+		uint32_t c = (x < A) ? 1 : 0;
+		if (subtract && j == 0)
+		{
+			const uint64_t y = x + 1;
+			c += (y < x) ? 1 : 0;
+			x = y;
+		}
+		sum[j] = x;
+		car[j] = c;
+	}
+}
+
+__global__ void k_big_add_finish(uint64_t* __restrict__ out, const uint64_t* __restrict__ sum, size_t n, int subtract, uint32_t* __restrict__ carry)
+{
+	for (size_t j = (size_t)blockIdx.x * blockDim.x + threadIdx.x; j < n; j += (size_t)gridDim.x * blockDim.x)
+	{
+		out[j] = sum[j];
+	}
+	if (carry != NULL && blockIdx.x == 0 && threadIdx.x == 0)
+	{
+		*carry = subtract ? ((sum[n] == 0) ? 1 : 0) : (uint32_t)sum[n];
+	}
+}
+
+void Gpu_root::Add(uint64_t* out, size_t n, const uint64_t* a, size_t a_limbs, const uint64_t* b, size_t b_limbs, size_t b_offset, uint64_t b_value, bool subtract,
+	uint32_t* carry, cudaStream_t stream)
+{
+	if (n < BIG_ADD_MIN_LIMBS)
+	{
+		gpu->Add(out, n, a, a_limbs, b, b_limbs, b_offset, b_value, subtract, carry, stream);
+		return;
+	}
+	if (n + 1 > add_capacity)
+	{
+		cudaFree(add_sum);
+		cudaFree(add_car);
+		add_resolver.release();
+		add_capacity = n + 1 + (n + 1) / 8;
+		CUDA_CHECK(cudaMalloc(&add_sum, add_capacity * sizeof(uint64_t)));
+		CUDA_CHECK(cudaMalloc(&add_car, add_capacity * sizeof(uint32_t)));
+		add_resolver.init((long)add_capacity);
+	}
+	const unsigned int blocks = (unsigned int)std::min<size_t>(65535, (n + 1 + 255) / 256);
+	k_big_add<<<blocks, 256, 0, stream>>>(add_sum, add_car, n, a, a_limbs, b, b_limbs, b_offset, b_value, subtract ? 1 : 0);
+	add_resolver.run(add_sum, add_car, (long)(n + 1), false, stream);
+	k_big_add_finish<<<blocks, 256, 0, stream>>>(out, add_sum, n, subtract ? 1 : 0, carry);
+	CUDA_CHECK(cudaGetLastError());
 }
 
 static unsigned int grid_size_leaves(size_t count)
@@ -2180,6 +2507,154 @@ template <int N> __global__ void __launch_bounds__(FACTOR_THREADS) k_factor_walk
 	}
 }
 
+//k_factor_walk with a warp per record: lane 0 keeps the record, all 32 lanes walk what is left of its value (x) with the constants
+//lane + 1 (+ 32 after a walk that finds all prime factors in the same step, up to FACTOR_WARP_CONSTANTS rounds), and the first lane to
+//find a factor gives it to lane 0, which splits it off (record_split) and hands the new x to all lanes. As with k_rho_warp, the first
+//of 32 walks needs far fewer steps than one walk, and the GPU is kept busy. The factors found are the same primes in any order
+//(k_factor_finish sorts them). A value that is a prime above max_prime is not smooth (tested by lane 0 when the walks find all
+//factors in the same step, or when they have gone limit / 2 steps), as is one whose walks go 2 limit steps without a factor; one
+//whose walks all run out of constants is left to the CPU (-1). Launch with blocks of 32 threads, one warp each.
+#define FACTOR_WARP_CONSTANTS 3
+template <int N, int LANES> __global__ void __launch_bounds__(32) k_factor_walk_warp(Factor_record* __restrict__ records, const uint32_t* __restrict__ list_count,
+	uint32_t capacity, uint32_t* __restrict__ next, uint64_t limit, uint64_t max_prime)
+{
+	const uint32_t count = (*list_count < capacity) ? *list_count : capacity;
+	const cg::thread_block_tile<LANES> tile = cg::tiled_partition<LANES>(cg::this_thread_block());
+	const int lane = (int)tile.thread_rank();
+	Factor_record L; //in lane 0
+	for (;;)
+	{
+		uint32_t j = 0;
+		int take = 0;
+		if (lane == 0)
+		{
+			j = atomicAdd(next, 1u);
+			take = (j >= count) ? -1 : ((records[j].status == 0 && records[j].n == N) ? 1 : 0);
+		}
+		j = tile.shfl(j, 0);
+		take = tile.shfl(take, 0);
+		if (take < 0)
+		{
+			return;
+		}
+		if (take == 0)
+		{
+			continue;
+		}
+		if (lane == 0)
+		{
+			L = records[j];
+		}
+		uint64_t x[N];
+		for (int k = 0; k < N; k++)
+		{
+			x[k] = records[j].x[k];
+		}
+		bool tested = false; //(lane 0)
+		Walk<N> walk;
+		uint64_t constant = 1 + (uint64_t)lane;
+		walk.Start(x, constant);
+		bool active = true;
+		for (;;)
+		{
+			uint64_t g[N];
+			for (int k = 0; k < N; k++)
+			{
+				g[k] = 0;
+			}
+			bool hit = false, whole = false;
+			if (active)
+			{
+				walk.Block(g);
+				if (is_one<N>(g))
+				{
+					active = walk.steps < 2 * limit;
+				}
+				else if (equal_limbs<N>(g, walk.n))
+				{
+					whole = true;
+					constant += LANES;
+					active = constant <= LANES * (uint64_t)FACTOR_WARP_CONSTANTS;
+					if (active)
+					{
+						walk.Start(x, constant);
+					}
+				}
+				else
+				{
+					hit = true;
+				}
+			}
+			const unsigned int hits = tile.ballot(hit);
+			const bool any_whole = tile.any(whole);
+			const bool any_active = tile.any(active);
+			const uint64_t steps0 = tile.shfl(walk.steps, 0);
+			//The status of the record after this block of steps, set by lane 0 and given to all lanes.
+			int status = 0, n_new = N;
+			if (hits != 0)
+			{
+				const int found = __ffs((int)hits) - 1;
+				uint64_t f[N];
+				for (int k = 0; k < N; k++)
+				{
+					f[k] = tile.shfl(g[k], found);
+				}
+				if (lane == 0)
+				{
+					record_split<N>(L, f, max_prime);
+					status = L.status;
+					n_new = L.n;
+				}
+			}
+			else if (lane == 0)
+			{
+				if ((any_whole || steps0 >= limit / 2) && !tested)
+				{
+					tested = true;
+					if (is_prime_limbs<N>(x))
+					{
+						L.status = FACTOR_NOT_SMOOTH;
+					}
+				}
+				if (L.status == 0 && !any_active)
+				{
+					//2 limit steps without a factor, or no constants left.
+					L.status = (steps0 >= 2 * limit) ? FACTOR_NOT_SMOOTH : -1;
+				}
+				status = L.status;
+				n_new = L.n;
+			}
+			status = tile.shfl(status, 0);
+			n_new = tile.shfl(n_new, 0);
+			if (status != 0 || n_new != N)
+			{
+				if (lane == 0)
+				{
+					records[j] = L;
+				}
+				break;
+			}
+			if (hits != 0)
+			{
+				//The new x for all lanes, and new walks.
+				for (int k = 0; k < N; k++)
+				{
+					uint64_t v = 0;
+					if (lane == 0)
+					{
+						v = L.x[k];
+					}
+					x[k] = tile.shfl(v, 0);
+				}
+				tested = false;
+				constant = 1 + (uint64_t)lane;
+				walk.Start(x, constant);
+				active = true;
+			}
+		}
+	}
+}
+
 #define RHO_WALK_LIMIT (1 << 20) //the cycle length up to which k_rho looks for a factor, as RHO_MAX_ITERATIONS in Smooth_factor.cpp
 //(twice that with two limbs, where the primes have up to 34 bits)
 
@@ -2267,6 +2742,582 @@ template <int N> __global__ void __launch_bounds__(FACTOR_THREADS) k_rho(const u
 			lp[2 * (size_t)i + 1] = primes[1];
 			have = false;
 		}
+	}
+}
+
+//k_rho with a warp per cofactor: its 32 lanes walk the same cofactor with the constants lane + 1 (a lane whose walk finds all
+//prime factors in the same step goes on with its constant + 32, up to RHO_WARP_CONSTANTS rounds), and the first lane to find a
+//factor ends the walks of the cofactor. One walk takes some 2^15 to 2^17 steps of dependent products, so k_rho ran few long chains
+//on an almost idle GPU; the first of 32 walks needs about a sixth of the steps, and the GPU is kept busy. The cofactors have two
+//prime factors (both above the factor base bound), so any factor gives the same two primes as k_rho; a cofactor that no walk splits
+//within the step limit stays LEAF_TINYQS for the CPU, as before. Launch with blocks of 32 threads, one warp each.
+#define RHO_WARP_CONSTANTS 3
+template <int N, int LANES> __global__ void __launch_bounds__(32) k_rho_warp(const uint64_t* __restrict__ c, size_t stride, const uint32_t* __restrict__ rho_list,
+	const uint32_t* __restrict__ rho_count, uint32_t* __restrict__ next, Leaf_check check, unsigned char* __restrict__ result, uint64_t* __restrict__ lp)
+{
+	const uint32_t count = *rho_count;
+	const cg::thread_block_tile<LANES> tile = cg::tiled_partition<LANES>(cg::this_thread_block());
+	const int lane = (int)tile.thread_rank();
+	for (;;)
+	{
+		uint32_t j = 0;
+		if (lane == 0)
+		{
+			j = atomicAdd(next, 1u);
+		}
+		j = tile.shfl(j, 0);
+		if (j >= count)
+		{
+			return;
+		}
+		const uint32_t i = rho_list[j];
+		uint64_t n[N];
+		for (int k = 0; k < N; k++)
+		{
+			n[k] = c[(size_t)i * stride + k];
+		}
+		Walk<N> walk;
+		uint64_t constant = 1 + (uint64_t)lane;
+		walk.Start(n, constant); //(a cofactor of exactly 64 bits has a zero top limb here, which the walk allows)
+		bool active = true;
+		uint64_t g[N];
+		for (int k = 0; k < N; k++)
+		{
+			g[k] = 0;
+		}
+		int found = -1;
+		for (;;)
+		{
+			bool hit = false;
+			if (active)
+			{
+				walk.Block(g);
+				if (is_one<N>(g))
+				{
+					active = walk.steps < 2 * (uint64_t)RHO_WALK_LIMIT * N;
+				}
+				else if (equal_limbs<N>(g, walk.n))
+				{
+					constant += LANES;
+					active = constant <= LANES * (uint64_t)RHO_WARP_CONSTANTS;
+					if (active)
+					{
+						walk.Start(n, constant);
+					}
+				}
+				else
+				{
+					hit = true;
+				}
+			}
+			const unsigned int hits = tile.ballot(hit);
+			if (hits != 0)
+			{
+				found = __ffs((int)hits) - 1;
+				break;
+			}
+			if (!tile.any(active))
+			{
+				break;
+			}
+		}
+		if (found < 0)
+		{
+			continue;
+		}
+		uint64_t f[N];
+		for (int k = 0; k < N; k++)
+		{
+			f[k] = tile.shfl(g[k], found);
+		}
+		if (lane != 0)
+		{
+			continue;
+		}
+		//The two factors must both be large primes, of one limb.
+		uint64_t primes[2] = { 0, 0 };
+		unsigned char r = LEAF_NOT_SMOOTH;
+		if (N == 1)
+		{
+			r = check_two_primes(f[0], n[0] / f[0], check, primes);
+		}
+		else
+		{
+			uint64_t d[FACTOR_LIMBS] = { 0, 0, 0, 0 }, q[FACTOR_LIMBS] = { 0, 0, 0, 0 };
+			int dn = 0;
+			for (int k = 0; k < N; k++)
+			{
+				d[k] = f[k];
+				q[k] = n[k];
+				dn = (f[k] != 0) ? k + 1 : dn;
+			}
+			const int qn = divide_exact_limbs(q, N, d, dn);
+			if (dn == 1 && qn == 1)
+			{
+				r = check_two_primes(d[0], q[0], check, primes);
+			}
+		}
+		result[i] = r;
+		lp[2 * (size_t)i] = primes[0];
+		lp[2 * (size_t)i + 1] = primes[1];
+	}
+}
+
+//Lanes per value of k_rho_warp and k_factor_walk_warp (8, 16 or 32; NFS_RHO_LANES, NFS_FACTOR_LANES): fewer walks of a value take more
+//steps until the first finds a factor, but less work in all (about sqrt(lanes) times one walk), and a warp then walks several values.
+static int env_lanes(const char* name, int fallback)
+{
+	const char* v = getenv(name);
+	const int x = (v != NULL) ? atoi(v) : fallback;
+	return (x == 8 || x == 16 || x == 32) ? x : fallback;
+}
+static int rho_lanes()
+{
+	static const int lanes = env_lanes("NFS_RHO_LANES", 32);
+	return lanes;
+}
+static int factor_lanes()
+{
+	static const int lanes = env_lanes("NFS_FACTOR_LANES", 32);
+	return lanes;
+}
+template <int N> static void launch_rho_warp(int lanes, unsigned int blocks, cudaStream_t stream, const uint64_t* c, size_t stride, const uint32_t* rho_list,
+	const uint32_t* rho_count, uint32_t* next, Leaf_check check, unsigned char* result, uint64_t* lp)
+{
+	if (lanes == 8)
+	{
+		k_rho_warp<N, 8><<<blocks, 32, 0, stream>>>(c, stride, rho_list, rho_count, next, check, result, lp);
+	}
+	else if (lanes == 16)
+	{
+		k_rho_warp<N, 16><<<blocks, 32, 0, stream>>>(c, stride, rho_list, rho_count, next, check, result, lp);
+	}
+	else
+	{
+		k_rho_warp<N, 32><<<blocks, 32, 0, stream>>>(c, stride, rho_list, rho_count, next, check, result, lp);
+	}
+}
+template <int N> static void launch_factor_walk_warp(int lanes, unsigned int blocks, cudaStream_t stream, Factor_record* records, const uint32_t* list_count,
+	uint32_t capacity, uint32_t* next, uint64_t limit, uint64_t max_prime)
+{
+	if (lanes == 8)
+	{
+		k_factor_walk_warp<N, 8><<<blocks, 32, 0, stream>>>(records, list_count, capacity, next, limit, max_prime);
+	}
+	else if (lanes == 16)
+	{
+		k_factor_walk_warp<N, 16><<<blocks, 32, 0, stream>>>(records, list_count, capacity, next, limit, max_prime);
+	}
+	else
+	{
+		k_factor_walk_warp<N, 32><<<blocks, 32, 0, stream>>>(records, list_count, capacity, next, limit, max_prime);
+	}
+}
+
+//ECM (Lenstra's elliptic curve method) for the cofactors of two limbs that k_classify lists for rho (rho_list2): odd composites of
+//64 to 128 bits whose prime factors are all above the factor base bound, so two of them for a large prime bound of up to 2^lpb with
+//mfb <= 2 lpb. With large primes of 35 to 38 bits rho needs 2^17 to 2^19 dependent steps for a cofactor, and k_rho_warp took most
+//of the time of the GPU (44 % of its kernel time for lpb 38). A curve costs a few thousand products, and the curves of the lanes
+//are independent work, where the walks of k_rho_warp repeat each other's. Any factor splits the cofactor into the same two primes,
+//so the relations are the ones rho finds; a cofactor that no curve splits stays LEAF_TINYQS, for the CPU, as before.
+//The curves: Montgomery curves B y^2 = x^3 + A x^2 + x with Suyama's parametrization (sigma = ECM_SIGMA0 + lane + lanes round,
+//12 divides the group order), x-only arithmetic in projective coordinates with (A + 2) / 4 as a fraction, so that no inverse is
+//needed. Stage 1: the Montgomery ladder with k = the product of the prime powers up to B1. Stage 2: the standard continuation up
+//to B2 with giant steps of ECM_D: a prime q = m ECM_D +- j (j coprime to ECM_D, below ECM_D / 2) is found by
+//X(m D Q) Z(j Q) - X(j Q) Z(m D Q), multiplied into an accumulator for the m and j where m D - j or m D + j is a prime in (B1, B2].
+#define ECM_D 60
+#define ECM_BABIES 8 //1, 7, 11, 13, 17, 19, 23, 29
+#define ECM_SIGMA0 6
+#define ECM_K_WORDS 128 //the bits of k, up to 4096 (B1 up to about 2800)
+#define ECM_PLAN_HEADER 4 //k bits, first and last giant step, rounds; then k (ECM_K_WORDS), then a byte per giant step
+
+struct Ecm_num
+{
+	uint64_t lo, hi;
+};
+
+struct Ecm_point
+{
+	Ecm_num x, z;
+};
+
+//Arithmetic modulo an odd n of up to two limbs, in Montgomery form with R = 2^128 (the functions of k_rho for two limbs).
+struct Ecm_mod
+{
+	uint64_t nlo, nhi, ninv;
+
+	__device__ __forceinline__ Ecm_num mul(Ecm_num a, const Ecm_num& b) const
+	{
+		montgomery_multiply128(a.lo, a.hi, b.lo, b.hi, nlo, nhi, ninv);
+		return a;
+	}
+	__device__ __forceinline__ Ecm_num sqr(Ecm_num a) const
+	{
+		montgomery_square128(a.lo, a.hi, nlo, nhi, ninv);
+		return a;
+	}
+	__device__ __forceinline__ Ecm_num add(const Ecm_num& a, const Ecm_num& b) const
+	{
+		uint64_t lo = a.lo + b.lo;
+		const uint64_t c = (lo < a.lo);
+		const uint64_t t = a.hi + b.hi;
+		uint64_t carry = (t < a.hi);
+		uint64_t hi = t + c;
+		carry |= (hi < t);
+		reduce_once128(lo, hi, carry, nlo, nhi);
+		return Ecm_num{ lo, hi };
+	}
+	__device__ __forceinline__ Ecm_num sub(const Ecm_num& a, const Ecm_num& b) const
+	{
+		uint64_t lo = a.lo - b.lo;
+		const uint64_t borrow = (a.lo < b.lo);
+		uint64_t hi = a.hi - b.hi - borrow;
+		if (a.hi < b.hi || (a.hi == b.hi && borrow))
+		{
+			const uint64_t l2 = lo + nlo;
+			hi += nhi + (l2 < lo);
+			lo = l2;
+		}
+		return Ecm_num{ lo, hi };
+	}
+	//2 P, with a24 = (A + 2) / 4 = a24n / a24d.
+	__device__ __forceinline__ Ecm_point dbl(const Ecm_point& p, const Ecm_num& a24n, const Ecm_num& a24d) const
+	{
+		const Ecm_num t1 = sqr(add(p.x, p.z));
+		const Ecm_num t2 = sqr(sub(p.x, p.z));
+		const Ecm_num t3 = sub(t1, t2);
+		const Ecm_num w = mul(t2, a24d);
+		return Ecm_point{ mul(w, t1), mul(t3, add(w, mul(t3, a24n))) };
+	}
+	//P + Q, with d = P - Q.
+	__device__ __forceinline__ Ecm_point dadd(const Ecm_point& p, const Ecm_point& q, const Ecm_point& d) const
+	{
+		const Ecm_num a = mul(sub(p.x, p.z), add(q.x, q.z));
+		const Ecm_num b = mul(add(p.x, p.z), sub(q.x, q.z));
+		return Ecm_point{ mul(d.z, sqr(add(a, b))), mul(d.x, sqr(sub(a, b))) };
+	}
+	__device__ __forceinline__ Ecm_num gcd_n(const Ecm_num& a) const
+	{
+		Ecm_num g;
+		gcd128_odd(a.lo, a.hi, nlo, nhi, g.lo, g.hi);
+		return g;
+	}
+	__device__ __forceinline__ bool nontrivial(const Ecm_num& g) const
+	{
+		return !(g.hi == 0 && g.lo == 1) && !(g.lo == nlo && g.hi == nhi);
+	}
+};
+
+//One curve on n (with r2 = R^2 mod n, one = R mod n): a nontrivial factor of n, or 1 or n.
+__device__ Ecm_num ecm_curve(const Ecm_mod& m, const Ecm_num& r2, const Ecm_num& one, uint64_t sigma, const uint32_t* __restrict__ plan)
+{
+	const int k_bits = (int)plan[0], m_first = (int)plan[1], m_last = (int)plan[2];
+	const uint32_t* __restrict__ k = plan + ECM_PLAN_HEADER;
+	const unsigned char* __restrict__ pairs = (const unsigned char*)(plan + ECM_PLAN_HEADER + ECM_K_WORDS);
+
+	//Suyama: u = sigma^2 - 5, v = 4 sigma, P = (u^3 : v^3), (A + 2) / 4 = (v - u)^3 (3 u + v) / (16 u^3 v).
+	const uint64_t u = sigma * sigma - 5, v = 4 * sigma;
+	const Ecm_num U = m.mul(Ecm_num{ u, 0 }, r2), V = m.mul(Ecm_num{ v, 0 }, r2);
+	const Ecm_num U3 = m.mul(m.sqr(U), U);
+	const Ecm_point P{ U3, m.mul(m.sqr(V), V) };
+	const Ecm_num vu = m.sub(V, U);
+	const Ecm_num a24n = m.mul(m.mul(m.sqr(vu), vu), m.mul(Ecm_num{ 3 * u + v, 0 }, r2));
+	Ecm_num a24d = m.mul(U3, V);
+	for (int i = 0; i < 4; i++)
+	{
+		a24d = m.add(a24d, a24d);
+	}
+
+	//Stage 1: the ladder (R1 - R0 = P throughout), from the top bit of k.
+	Ecm_point R0 = P, R1 = m.dbl(P, a24n, a24d);
+	for (int i = k_bits - 2; i >= 0; i--)
+	{
+		const bool bit = (__ldg(k + (i >> 5)) >> (i & 31)) & 1;
+		if (bit)
+		{
+			const Ecm_point t = R0;
+			R0 = R1;
+			R1 = t;
+		}
+		const Ecm_point s = m.dadd(R0, R1, P);
+		R0 = m.dbl(R0, a24n, a24d);
+		R1 = s;
+		if (bit)
+		{
+			const Ecm_point t = R0;
+			R0 = R1;
+			R1 = t;
+		}
+	}
+	const Ecm_point Q = R0;
+	const Ecm_num g1 = m.gcd_n(Q.z);
+	if (m.nontrivial(g1))
+	{
+		return g1;
+	}
+
+	//Stage 2: the babies j Q for odd j up to 29 coprime to 30 (from the odd multiples), and the giant step G = 60 Q = 31 Q + 29 Q.
+	Ecm_point baby[ECM_BABIES];
+	const Ecm_point Q2 = m.dbl(Q, a24n, a24d);
+	Ecm_point before = Q, odd = m.dadd(Q2, Q, Q); //1 Q and 3 Q
+	baby[0] = Q;
+	int b = 1;
+#pragma unroll
+	for (int j = 5; j <= 31; j += 2)
+	{
+		const Ecm_point next = m.dadd(odd, Q2, before);
+		before = odd;
+		odd = next;
+		if (j == 7 || j == 11 || j == 13 || j == 17 || j == 19 || j == 23 || j == 29)
+		{
+			baby[b++] = next;
+		}
+	}
+	const Ecm_point G = m.dadd(odd, before, Q2);
+	Ecm_point S = G, S_before = G;
+	Ecm_num acc = one;
+	for (int step = 1; step <= m_last; step++)
+	{
+		if (step == 2)
+		{
+			S = m.dbl(G, a24n, a24d);
+		}
+		else if (step > 2)
+		{
+			const Ecm_point next = m.dadd(S, G, S_before);
+			S_before = S;
+			S = next;
+		}
+		if (step < m_first)
+		{
+			continue;
+		}
+		const unsigned int mask = __ldg(pairs + step);
+#pragma unroll
+		for (int j = 0; j < ECM_BABIES; j++)
+		{
+			if ((mask >> j) & 1)
+			{
+				acc = m.mul(acc, m.sub(m.mul(S.x, baby[j].z), m.mul(baby[j].x, S.z)));
+			}
+		}
+	}
+	return m.gcd_n(acc);
+}
+
+//A tile of LANES threads per cofactor, each lane a curve, up to plan[3] rounds of curves; the warp goes on until none of its tiles
+//has a cofactor left. Launch with blocks of 32 threads.
+template <int LANES> __global__ void __launch_bounds__(32) k_ecm(const uint64_t* __restrict__ c, size_t stride, const uint32_t* __restrict__ list,
+	const uint32_t* __restrict__ list_count, uint32_t* __restrict__ next, Leaf_check check, unsigned char* __restrict__ result, uint64_t* __restrict__ lp,
+	const uint32_t* __restrict__ plan)
+{
+	const uint32_t count = *list_count;
+	const cg::thread_block_tile<LANES> tile = cg::tiled_partition<LANES>(cg::this_thread_block());
+	const int lane = (int)tile.thread_rank();
+	const int rounds = (int)plan[3];
+	//A tile without a cofactor computes on this one (an odd number above 2^64) until the warp is done.
+	Ecm_mod m;
+	m.nlo = 13;
+	m.nhi = 1;
+	m.ninv = montgomery_inverse64(m.nlo);
+	Ecm_num r2{ 1, 0 }, one{ 1, 0 };
+	bool have = false, first = true;
+	uint32_t i = 0;
+	int round = 0;
+	for (;;)
+	{
+		if (!have)
+		{
+			uint32_t j = 0;
+			if (lane == 0)
+			{
+				j = atomicAdd(next, 1u);
+			}
+			j = tile.shfl(j, 0);
+			if (j < count)
+			{
+				have = true;
+				i = list[j];
+				m.nlo = c[(size_t)i * stride];
+				m.nhi = c[(size_t)i * stride + 1];
+				m.ninv = montgomery_inverse64(m.nlo);
+				round = 0;
+			}
+			if (have || first)
+			{
+				//one = 2^128 mod n and r2 = 2^256 mod n, by doubling.
+				Ecm_num x{ 1, 0 };
+				for (int k = 0; k < 256; k++)
+				{
+					double_mod128(x.lo, x.hi, m.nlo, m.nhi);
+					if (k == 127)
+					{
+						one = x;
+					}
+				}
+				r2 = x;
+				first = false;
+			}
+		}
+		if (!__any_sync(0xffffffffu, have))
+		{
+			return;
+		}
+		const Ecm_num g = ecm_curve(m, r2, one, ECM_SIGMA0 + (uint64_t)lane + (uint64_t)LANES * (uint64_t)round, plan);
+		const unsigned int hits = tile.ballot(have && m.nontrivial(g));
+		if (!have)
+		{
+			continue;
+		}
+		if (hits == 0)
+		{
+			have = ++round < rounds;
+			continue;
+		}
+		const int found = __ffs((int)hits) - 1;
+		Ecm_num f;
+		f.lo = tile.shfl(g.lo, found);
+		f.hi = tile.shfl(g.hi, found);
+		have = false;
+		if (lane != 0)
+		{
+			continue;
+		}
+		//The two factors must both be large primes, of one limb.
+		uint64_t primes[2] = { 0, 0 };
+		unsigned char r = LEAF_NOT_SMOOTH;
+		uint64_t d[FACTOR_LIMBS] = { f.lo, f.hi, 0, 0 }, q[FACTOR_LIMBS] = { m.nlo, m.nhi, 0, 0 };
+		const int dn = (f.hi != 0) ? 2 : 1;
+		const int qn = divide_exact_limbs(q, 2, d, dn);
+		if (dn == 1 && qn == 1)
+		{
+			r = check_two_primes(d[0], q[0], check, primes);
+		}
+		result[i] = r;
+		lp[2 * (size_t)i] = primes[0];
+		lp[2 * (size_t)i + 1] = primes[1];
+	}
+}
+
+//The parameters of ECM for the cofactors of up to max_bits bits (both prime factors above the factor base bound, the smaller of up to
+//max_bits / 2 bits): B1 from a table (NFS_ECM_B1 to try others), B2 = ECM_B2_FACTOR B1, rounds of curves (NFS_ECM_ROUNDS).
+#define ECM_B2_FACTOR 50
+static int ecm_env(const char* name, int fallback, int low, int high)
+{
+	const char* v = getenv(name);
+	const int x = (v != NULL) ? atoi(v) : fallback;
+	return (x >= low && x <= high) ? x : fallback;
+}
+static bool ecm_enabled()
+{
+	static const bool on = ecm_env("NFS_ECM", 1, 0, 1) != 0;
+	return on;
+}
+static int ecm_lanes()
+{
+	static const int lanes = env_lanes("NFS_ECM_LANES", 16); //16: lpba 38 64 s vs 66-67 s with 32 (500M pairs, 5090), the same at 34 and 36
+	return lanes;
+}
+static int ecm_default_b1(int max_bits)
+{
+	return (max_bits <= 64) ? 125 : (max_bits <= 68) ? 165 : (max_bits <= 72) ? 250 : (max_bits <= 76) ? 400 : (max_bits <= 84) ? 700 : 1000;
+}
+
+//The plan of a B1 on the current device (made once, kept for the run): see ECM_PLAN_HEADER.
+static const uint32_t* ecm_plan(int max_bits)
+{
+	static std::mutex lock;
+	static std::map<std::pair<int, int>, uint32_t*> plans;
+	const int B1 = ecm_env("NFS_ECM_B1", ecm_default_b1(max_bits), 20, 2800);
+	const int B2 = ECM_B2_FACTOR * B1;
+	const int rounds = ecm_env("NFS_ECM_ROUNDS", 4, 1, 1000);
+	int device = 0;
+	CUDA_CHECK(cudaGetDevice(&device));
+	std::lock_guard<std::mutex> guard(lock);
+	uint32_t*& plan = plans[std::make_pair(device, B1)];
+	if (plan != NULL)
+	{
+		return plan;
+	}
+	std::vector<char> composite((size_t)B2 + 1, 0);
+	for (int p = 2; (long long)p * p <= B2; p++)
+	{
+		if (!composite[p])
+		{
+			for (int q = p * p; q <= B2; q += p)
+			{
+				composite[q] = 1;
+			}
+		}
+	}
+	mpz_class k = 1;
+	for (int p = 2; p <= B1; p++)
+	{
+		if (!composite[p])
+		{
+			long long power = p;
+			while (power * p <= B1)
+			{
+				power *= p;
+			}
+			k *= mpz_class((unsigned long)power);
+		}
+	}
+	const int k_bits = (int)mpz_sizeinbase(k.get_mpz_t(), 2);
+	const int babies[ECM_BABIES] = { 1, 7, 11, 13, 17, 19, 23, 29 };
+	const int m_last = (B2 + ECM_D / 2) / ECM_D;
+	std::vector<unsigned char> pairs((size_t)m_last + 1, 0);
+	int m_first = m_last;
+	for (int q = B1 + 1; q <= B2; q++)
+	{
+		if (composite[q] || q <= 5)
+		{
+			continue;
+		}
+		const int step = (q + ECM_D / 2) / ECM_D;
+		const int j = abs(q - step * ECM_D);
+		for (int b = 0; b < ECM_BABIES; b++)
+		{
+			if (babies[b] == j)
+			{
+				pairs[step] |= (unsigned char)(1u << b);
+				m_first = std::min(m_first, step);
+			}
+		}
+	}
+	const size_t words = ECM_PLAN_HEADER + ECM_K_WORDS + (pairs.size() + 3) / 4;
+	std::vector<uint32_t> host(words, 0);
+	host[0] = (uint32_t)k_bits;
+	host[1] = (uint32_t)m_first;
+	host[2] = (uint32_t)m_last;
+	host[3] = (uint32_t)rounds;
+	for (int b = 0; b < k_bits; b++)
+	{
+		if (mpz_tstbit(k.get_mpz_t(), (mp_bitcnt_t)b))
+		{
+			host[ECM_PLAN_HEADER + b / 32] |= 1u << (b % 32);
+		}
+	}
+	memcpy(host.data() + ECM_PLAN_HEADER + ECM_K_WORDS, pairs.data(), pairs.size());
+	CUDA_CHECK(cudaMalloc(&plan, words * sizeof(uint32_t)));
+	CUDA_CHECK(cudaMemcpy(plan, host.data(), words * sizeof(uint32_t), cudaMemcpyHostToDevice));
+	return plan;
+}
+
+static void launch_ecm(int lanes, unsigned int blocks, cudaStream_t stream, const uint64_t* c, size_t stride, const uint32_t* list,
+	const uint32_t* list_count, uint32_t* next, Leaf_check check, unsigned char* result, uint64_t* lp, const uint32_t* plan)
+{
+	if (lanes == 8)
+	{
+		k_ecm<8><<<blocks, 32, 0, stream>>>(c, stride, list, list_count, next, check, result, lp, plan);
+	}
+	else if (lanes == 16)
+	{
+		k_ecm<16><<<blocks, 32, 0, stream>>>(c, stride, list, list_count, next, check, result, lp, plan);
+	}
+	else
+	{
+		k_ecm<32><<<blocks, 32, 0, stream>>>(c, stride, list, list_count, next, check, result, lp, plan);
 	}
 }
 
@@ -2360,14 +3411,17 @@ static void launch_factoring(const uint32_t* list, const uint32_t* list_count, s
 	size_t threads = most / FACTOR_VALUES_PER_THREAD;
 	threads = (threads > FACTOR_MIN_THREADS) ? threads : FACTOR_MIN_THREADS;
 	const unsigned int walk_blocks = (unsigned int)std::min<size_t>(65535, (threads + FACTOR_THREADS - 1) / FACTOR_THREADS);
+	//k_factor_walk_warp: a warp (block) per record.
+	const unsigned int warp_blocks = (unsigned int)std::min<size_t>(65535, std::max<size_t>(8, most));
+	(void)walk_blocks;
 	CUDA_CHECK(cudaMemsetAsync(next, 0, 8 * sizeof(uint32_t), stream));
 	k_factor_start<<<start_blocks, FACTOR_THREADS, 0, stream>>>(list, list_count, values, stride, size, lp, records, capacity, max_prime);
 	for (int round = 0; round < 2; round++)
 	{
-		k_factor_walk<4><<<walk_blocks, FACTOR_THREADS, 0, stream>>>(records, list_count, capacity, next + 4 * round, limit, max_prime);
-		k_factor_walk<3><<<walk_blocks, FACTOR_THREADS, 0, stream>>>(records, list_count, capacity, next + 4 * round + 1, limit, max_prime);
-		k_factor_walk<2><<<walk_blocks, FACTOR_THREADS, 0, stream>>>(records, list_count, capacity, next + 4 * round + 2, limit, max_prime);
-		k_factor_walk<1><<<walk_blocks, FACTOR_THREADS, 0, stream>>>(records, list_count, capacity, next + 4 * round + 3, limit, max_prime);
+		launch_factor_walk_warp<4>(factor_lanes(), warp_blocks, stream, records, list_count, capacity, next + 4 * round, limit, max_prime);
+		launch_factor_walk_warp<3>(factor_lanes(), warp_blocks, stream, records, list_count, capacity, next + 4 * round + 1, limit, max_prime);
+		launch_factor_walk_warp<2>(factor_lanes(), warp_blocks, stream, records, list_count, capacity, next + 4 * round + 2, limit, max_prime);
+		launch_factor_walk_warp<1>(factor_lanes(), warp_blocks, stream, records, list_count, capacity, next + 4 * round + 3, limit, max_prime);
 	}
 	const unsigned int finish_blocks = (unsigned int)std::min<size_t>(65535, std::max<size_t>(1, (max_count + 127) / 128));
 	k_factor_finish<<<finish_blocks, 128, 0, stream>>>(records, list_count, capacity, factor_count, factor_offset, pool, pool_used, pool_capacity);
@@ -2541,6 +3595,11 @@ public:
 	~Gpu_tree_backend();
 	mp_bitcnt_t Build_product_tree();
 	void Scaled_root(mpz_srcptr prime_product);
+	bool Root_value(mpz_ptr root);
+	bool Root_matches(mpz_srcptr root);
+	bool Set_root_fraction(mpz_srcptr fraction);
+	void Set_root_only(bool only) { root_only = only; }
+	Pinned<uint64_t> fraction_staging; //for Set_root_fraction
 	void Remainder_tree();
 	void Leaf_cofactors();
 	bool Set_leaf_check(const Leaf_check& check);
@@ -2575,6 +3634,7 @@ private:
 	Gpu_ntt* gpu;
 	Gpu_root* root;
 	Gpu_number fraction; //of the root
+	bool root_only = false; //Set_root_only: no transforms kept for the remainder tree
 	size_t leaf_limbs; //the most limbs of a leaf
 	//The leaves from pairs (Set_leaf_pairs): the polynomial on the GPU (as that of k_other_norms) and on the host, the pairs of the
 	//batch, and the leaves whose value is 0.
@@ -3176,7 +4236,7 @@ mp_bitcnt_t Gpu_tree_backend::Build_product_tree()
 			const size_t T = p.Length();
 			//The transforms of the children are kept for the remainder tree, except those of the leaves.
 			uint32_t* X;
-			if (depth + 1 <= levels - 2)
+			if (depth + 1 <= levels - 2 && !root_only)
 			{
 				reserve(children.transform, children.transform_capacity, (size_t)p.primes * 2 * count * T);
 				X = children.transform;
@@ -3223,6 +4283,67 @@ void Gpu_tree_backend::Scaled_root(mpz_srcptr prime_product)
 	{
 		Download(0); //The leaves are below the root.
 	}
+}
+
+//The root of the product tree, from the GPU.
+bool Gpu_tree_backend::Root_value(mpz_ptr result)
+{
+	gpu_start();
+	const size_t limbs = (size_t)((node_bits[0] + GMP_LIMB_BITS - 1) / GMP_LIMB_BITS);
+	if (result->_mp_alloc < (int)limbs + 1)
+	{
+		mpz_realloc2(result, (limbs + 1) * GMP_LIMB_BITS);
+	}
+	CUDA_CHECK(cudaMemcpy(result->_mp_d, depth_data[0].level.limbs, limbs * sizeof(uint64_t), cudaMemcpyDeviceToHost));
+	size_t n = limbs;
+	while (n > 0 && result->_mp_d[n - 1] == 0)
+	{
+		n--;
+	}
+	result->_mp_size = (int)n;
+	return true;
+}
+
+#define ROOT_MATCH_LIMBS 32
+bool Gpu_tree_backend::Root_matches(mpz_srcptr root)
+{
+	gpu_start();
+	if ((mp_bitcnt_t)mpz_sizeinbase(root, 2) != node_bits[0] || mpz_sgn(root) <= 0)
+	{
+		return false;
+	}
+	const size_t limbs = mpz_size(root);
+	const size_t k = std::min<size_t>(ROOT_MATCH_LIMBS, limbs);
+	uint64_t low[ROOT_MATCH_LIMBS], high[ROOT_MATCH_LIMBS];
+	CUDA_CHECK(cudaMemcpy(low, depth_data[0].level.limbs, k * sizeof(uint64_t), cudaMemcpyDeviceToHost));
+	CUDA_CHECK(cudaMemcpy(high, depth_data[0].level.limbs + (limbs - k), k * sizeof(uint64_t), cudaMemcpyDeviceToHost));
+	return memcmp(low, root->_mp_d, k * sizeof(uint64_t)) == 0 && memcmp(high, root->_mp_d + (limbs - k), k * sizeof(uint64_t)) == 0;
+}
+
+//The fraction of the root from a Root_service, in place of Scaled_root: it replaces the product on the GPU, as there.
+bool Gpu_tree_backend::Set_root_fraction(mpz_srcptr f)
+{
+	gpu_start();
+	Depth& top = depth_data[0];
+	const size_t n = (mpz_size(f) > 0) ? mpz_size(f) : 1;
+	if (n > top.level.stride)
+	{
+		Set_stride(top, 1, n);
+	}
+	CUDA_CHECK(cudaMemsetAsync(top.level.limbs, 0, top.level.stride * sizeof(uint64_t), 0));
+	if (mpz_size(f) > 0)
+	{
+		//Through page-locked memory, which copies at full speed.
+		fraction_staging.resize(mpz_size(f));
+		memcpy(fraction_staging.data(), f->_mp_d, mpz_size(f) * sizeof(uint64_t));
+		CUDA_CHECK(cudaMemcpy(top.level.limbs, fraction_staging.data(), mpz_size(f) * sizeof(uint64_t), cudaMemcpyHostToDevice));
+	}
+	gpu->Size(top.level.limbs, n, top.level.size, NULL, 0);
+	if (levels < 3)
+	{
+		Download(0); //The leaves are below the root.
+	}
+	return true;
 }
 
 __global__ void k_shifts(const uint32_t* __restrict__ parent_bits, const uint32_t* __restrict__ node_bits, size_t count, uint32_t guard, uint32_t* __restrict__ shift,
@@ -3376,10 +4497,19 @@ void Gpu_tree_backend::Leaf_cofactors()
 				reserve(rho_next, rho_next_capacity, 2);
 				CUDA_CHECK(cudaMemsetAsync(rho_next, 0, 2 * sizeof(uint32_t), rho_stream));
 				const unsigned int rho_blocks = (unsigned int)std::min<size_t>(8192, std::max<size_t>(8, (size_t)num_leaves / (FACTOR_VALUES_PER_THREAD * FACTOR_THREADS)));
-				k_rho<1><<<rho_blocks, FACTOR_THREADS, 0, rho_stream>>>(cofactors.limbs, K, rho_list + 1, rho_list, rho_next, check, classes, large_primes);
+				launch_rho_warp<1>(rho_lanes(), rho_blocks, rho_stream, cofactors.limbs, K, rho_list + 1, rho_list, rho_next, check, classes, large_primes);
 				if (check.max_cofactor_bits > 63 && K >= 2)
 				{
-					k_rho<2><<<rho_blocks, FACTOR_THREADS, 0, rho_stream>>>(cofactors.limbs, K, rho_list2 + 1, rho_list2, rho_next + 1, check, classes, large_primes);
+					//The cofactors of two limbs with ECM (NFS_ECM=0: rho, as before).
+					if (ecm_enabled())
+					{
+						launch_ecm(ecm_lanes(), rho_blocks, rho_stream, cofactors.limbs, K, rho_list2 + 1, rho_list2, rho_next + 1, check, classes, large_primes,
+							ecm_plan(check.max_cofactor_bits));
+					}
+					else
+					{
+						launch_rho_warp<2>(rho_lanes(), rho_blocks, rho_stream, cofactors.limbs, K, rho_list2 + 1, rho_list2, rho_next + 1, check, classes, large_primes);
+					}
 				}
 				CUDA_CHECK(cudaGetLastError());
 				CUDA_CHECK(cudaEventRecord(rho_done, rho_stream));
@@ -3857,28 +4987,74 @@ void gpu_product_list(const uint32_t* factors, size_t n, mpz_class& result)
 }
 
 //As many trees as fit in 70 % of the free memory of the GPU (the rest is left for the second stage, the products of the setup,
-//and other programs), less reserve_bytes (for the batch check of the other side's norms, which comes later), from 1 to
-//GPU_MAX_PIPELINE. A tree takes about 20 to 25 bytes per bit of its leaves, measured for 17 to 21 levels, and about 150 bytes per
-//leaf for the checks of the cofactors and the factoring of the relations found.
-int gpu_pipeline(int levels, int max_bits_in_input, bool report, double reserve_bytes)
+//and other programs), less memory.reserve (for the batch check of the other side's norms, which comes later), from 1 to
+//memory.max_slots. A tree takes about 20 to 25 bytes per bit of its leaves, measured for 17 to 21 levels, and about 150 bytes per
+//leaf for the checks of the cofactors and the factoring of the relations found; with a large prime product, memory.slot_extra
+//more per batch. The fixed memory of a large prime product (memory.fixed) comes out of the 30 % first, of which at least 8 % stay
+//free (unless memory.keep_headroom). For alim 2^32 (a prime product of 5 Gbit) on an RTX 5090 and 4090, measured: 14.6 GB and
+//3.2 GB per batch of 21 levels with superroot, 6 GB and 6.1 GB per batch without.
+static double gpu_free_bytes(double* total)
 {
 	gpu_start();
 	size_t free_bytes = 0, total_bytes = 0;
 	if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess)
 	{
+		return -1;
+	}
+	if (total != NULL)
+	{
+		*total = (double)total_bytes;
+	}
+	return (double)free_bytes;
+}
+
+static double gpu_tree_bytes(int levels, int max_bits_in_input, const Gpu_plan_memory& memory)
+{
+	return (memory.bytes_per_bit * max_bits_in_input + 150.0) * (double)((size_t)1 << (levels - 1)) + 64e6 + memory.slot_extra;
+}
+
+static double gpu_usable_bytes(double free_bytes, const Gpu_plan_memory& memory)
+{
+	const double headroom = memory.keep_headroom ? 0.3 * free_bytes : std::max(0.3 * free_bytes - memory.fixed, 0.08 * free_bytes);
+	return free_bytes - headroom - memory.reserve - memory.fixed;
+}
+
+int gpu_trees_that_fit(int levels, int max_bits_in_input, const Gpu_plan_memory& memory)
+{
+	const double free_bytes = gpu_free_bytes(NULL);
+	if (free_bytes < 0)
+	{
+		return 1;
+	}
+	const double usable = gpu_usable_bytes(free_bytes, memory);
+	return (usable > 0) ? (int)std::min(1e6, usable / gpu_tree_bytes(levels, max_bits_in_input, memory)) : 0;
+}
+
+int gpu_pipeline(int levels, int max_bits_in_input, bool report, const Gpu_plan_memory& memory)
+{
+	double total_bytes = 0;
+	const double free_bytes = gpu_free_bytes(&total_bytes);
+	if (free_bytes < 0)
+	{
 		return 2;
 	}
-	const double tree_bytes = (26.0 * max_bits_in_input + 150.0) * (double)((size_t)1 << (levels - 1)) + 64e6;
-	const double usable = 0.7 * (double)free_bytes - reserve_bytes;
-	int trees = (usable > 0) ? (int)(usable / tree_bytes) : 0;
+	const double tree_bytes = gpu_tree_bytes(levels, max_bits_in_input, memory);
+	const double usable = gpu_usable_bytes(free_bytes, memory);
+	int trees = (usable > 0) ? (int)std::min(1e6, usable / tree_bytes) : 0;
 	if (trees < 1 && report)
 	{
-		printf("GPU: %.1f GB free may not be enough for a tree of about %.2f GB; treelevels in the polynomial file can make it smaller.\n", free_bytes / 1e9, tree_bytes / 1e9);
+		printf("GPU: %.1f GB free may not be enough for a tree of about %.2f GB%s; treelevels in the polynomial file can make it smaller.\n", free_bytes / 1e9, tree_bytes / 1e9,
+			(memory.fixed >= 1e9) ? " and the prime product" : "");
 	}
-	trees = (trees < 1) ? 1 : ((trees > GPU_MAX_PIPELINE) ? GPU_MAX_PIPELINE : trees);
+	trees = (trees < 1) ? 1 : ((trees > memory.max_slots) ? memory.max_slots : trees);
 	if (report)
 	{
-		printf("GPU: %.1f of %.1f GB free, about %.2f GB per tree: %d batches in progress at once.\n", free_bytes / 1e9, total_bytes / 1e9, tree_bytes / 1e9, trees);
+		char fixed[64] = "";
+		if (memory.fixed >= 1e9)
+		{
+			snprintf(fixed, sizeof fixed, " and %.1f GB for the prime product", memory.fixed / 1e9);
+		}
+		printf("GPU: %.1f of %.1f GB free, about %.2f GB per tree%s: %d batches in progress at once.\n", free_bytes / 1e9, total_bytes / 1e9, tree_bytes / 1e9, fixed, trees);
 	}
 	return trees;
 }
@@ -3887,4 +5063,570 @@ Tree_backend* create_gpu_tree_backend(int levels, int max_bits_in_input)
 {
 	gpu_start();
 	return new Gpu_tree_backend(levels, max_bits_in_input);
+}
+
+#define SUPER_EXTRA_GUARD 16 //guard bits of the tree over the roots beyond those of the batches' trees (its own few truncations)
+//The most bits of the roots of one tree over roots (see Super_worker): 2^31, or 2^NFS_SUPER_LOG_BITS (28 to 31).
+static mp_bitcnt_t super_max_bits()
+{
+	static const mp_bitcnt_t bits = []
+	{
+		const char* v = getenv("NFS_SUPER_LOG_BITS");
+		const int x = (v != NULL) ? atoi(v) : 31;
+		return (mp_bitcnt_t)1 << std::max(28, std::min(31, x));
+	}();
+	return bits;
+}
+#define SUPER_MAX_BITS super_max_bits()
+//The scaled remainder tree over the roots of a group of batches, on the GPU (superroot): the product tree of the roots, the fraction
+//of its root from the prime product (Gpu_root::Compute, which takes the large products to the large NTT), and the fractions of the
+//nodes down to the leaves, each from its parent's times its sibling, keeping bits(node) + guard bits, as in the batches' trees
+//(Cpu_tree_backend::Remainder_pair). Only the roots go to the GPU and the fractions of the leaves (the batches) come back.
+class Gpu_super
+{
+public:
+	//On a stream of the highest priority: the trees over roots are long chains of dependent steps, which otherwise wait behind
+	//the kernels of the batches' trees and checks.
+	Gpu_super() : root(&ntt)
+	{
+		int least = 0, greatest = 0;
+		CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&least, &greatest));
+		CUDA_CHECK(cudaStreamCreateWithPriority(&stream, cudaStreamNonBlocking, greatest));
+		root.Set_stream(stream);
+	}
+	~Gpu_super()
+	{
+		cudaStreamSynchronize(stream);
+		cudaStreamDestroy(stream);
+	}
+
+	//out[i] = floor((P mod X_i) 2^(bits(X_i) + guard) / X_i), or one less, for the roots X_i.
+	void Fractions(const std::vector<const mpz_class*>& roots, mpz_srcptr P, mp_bitcnt_t guard, std::vector<mpz_class>& out)
+	{
+		gpu_start();
+		const int K = (int)roots.size();
+		int leaves = 2, L = 2;
+		while (leaves < K)
+		{
+			leaves *= 2;
+			L++;
+		}
+		const mp_bitcnt_t G = guard + SUPER_EXTRA_GUARD;
+		//The numbers stay allocated from group to group (cudaFree would wait for the whole GPU).
+		if ((int)node.size() < L)
+		{
+			node.resize(L);
+			frac.resize(L);
+		}
+		std::vector<std::vector<mp_bitcnt_t>> bits(L);
+		for (int d = 0; d < L; d++)
+		{
+			while ((int)node[d].size() < (1 << d))
+			{
+				node[d].emplace_back(new Gpu_number);
+				frac[d].emplace_back(new Gpu_number);
+			}
+			bits[d].assign(1 << d, 0);
+		}
+		mpz_class one = 1;
+		for (int i = 0; i < leaves; i++)
+		{
+			mpz_srcptr v = (i < K) ? roots[i]->get_mpz_t() : one.get_mpz_t();
+			root.From_mpz(*node[L - 1][i], v, 1);
+			bits[L - 1][i] = mpz_sizeinbase(v, 2);
+		}
+		for (int d = L - 2; d >= 0; d--)
+		{
+			for (int i = 0; i < (1 << d); i++)
+			{
+				Gpu_number& c0 = *node[d + 1][2 * i];
+				Gpu_number& c1 = *node[d + 1][2 * i + 1];
+				root.Multiply(*node[d][i], c0.d, c0.n, c1.d, c1.n);
+				bits[d][i] = root.Bits(node[d][i]->d, node[d][i]->n);
+			}
+		}
+		const mp_bitcnt_t xb = bits[0][0];
+		root.Compute(*frac[0][0], node[0][0]->d, (size_t)((xb + GMP_LIMB_BITS - 1) / GMP_LIMB_BITS), xb, xb + G, P);
+		for (int d = 1; d < L; d++)
+		{
+			for (int i = 0; i < (1 << d); i++)
+			{
+				const Gpu_number& y = *frac[d - 1][i / 2];
+				const Gpu_number& sib = *node[d][i ^ 1];
+				root.Multiply(product, y.d, y.n, sib.d, sib.n);
+				const mp_bitcnt_t pb = bits[d - 1][i / 2], cb = bits[d][i];
+				Gpu_number& f = *frac[d][i];
+				f.Resize((size_t)((cb + G + GMP_LIMB_BITS - 1) / GMP_LIMB_BITS) + 1);
+				ntt.Shift(f.d, f.n, product.d, product.n, (long long)(pb - cb), cb + G, false, stream);
+			}
+		}
+		out.resize(K);
+		for (int i = 0; i < K; i++)
+		{
+			const mp_bitcnt_t cb = bits[L - 1][i];
+			t.Resize((size_t)((cb + guard + GMP_LIMB_BITS - 1) / GMP_LIMB_BITS) + 1);
+			ntt.Shift(t.d, t.n, frac[L - 1][i]->d, frac[L - 1][i]->n, (long long)SUPER_EXTRA_GUARD, cb + guard, false, stream);
+			root.To_mpz(out[i].get_mpz_t(), t.d, t.n);
+		}
+		CUDA_CHECK(cudaStreamSynchronize(stream));
+	}
+
+private:
+	Gpu_ntt ntt;
+	Gpu_root root;
+	cudaStream_t stream;
+	std::vector<std::vector<std::unique_ptr<Gpu_number>>> node, frac;
+	Gpu_number product, t;
+};
+
+//------------------------------------------------------------------------------------------------------------- Root_service
+namespace
+{
+
+//The products of the scaled remainder tree over the roots of a group of batches: the large ones on the GPU with the large NTT
+//(Big_engine, shared with Gpu_root, one product at a time), the others with MPIR. result may be a or b.
+class Big_tree_products : public Tree_products
+{
+public:
+	~Big_tree_products()
+	{
+		cudaFree(da);
+		cudaFree(db);
+		cudaFree(dout);
+	}
+
+	void Multiply(mpz_ptr result, mpz_srcptr a, mpz_srcptr b)
+	{
+		const size_t na = mpz_size(a), nb = mpz_size(b);
+		if (na == 0 || nb == 0)
+		{
+			mpz_set_ui(result, 0);
+			return;
+		}
+		const bool negative = (mpz_sgn(a) < 0) != (mpz_sgn(b) < 0);
+		if (!Gpu_product(result, a, na, b, nb, false, 0))
+		{
+			mpz_mul(result, a, b);
+			return;
+		}
+		if (negative)
+		{
+			mpz_neg(result, result);
+		}
+	}
+
+	mp_bitcnt_t Product_mod(mpz_ptr result, mpz_srcptr y, mpz_srcptr x, mp_bitcnt_t min_L)
+	{
+		mp_bitcnt_t need = min_L;
+		need = std::max<mp_bitcnt_t>(need, mpz_sizeinbase(y, 2));
+		need = std::max<mp_bitcnt_t>(need, mpz_sizeinbase(x, 2));
+		const int n = big_log((size_t)((need + GMP_LIMB_BITS - 1) / GMP_LIMB_BITS));
+		const mp_bitcnt_t L = (mp_bitcnt_t)GMP_LIMB_BITS << n;
+		if (mpz_sgn(y) == 0 || mpz_sgn(x) == 0)
+		{
+			mpz_set_ui(result, 0);
+			return L;
+		}
+		if (!Gpu_product(result, y, mpz_size(y), x, mpz_size(x), true, n))
+		{
+			//modulo 2^L - 1 on the CPU
+			mpz_class t, hi;
+			mpz_mul(t.get_mpz_t(), y, x);
+			while (mpz_sizeinbase(t.get_mpz_t(), 2) > L)
+			{
+				mpz_tdiv_q_2exp(hi.get_mpz_t(), t.get_mpz_t(), L);
+				mpz_tdiv_r_2exp(t.get_mpz_t(), t.get_mpz_t(), L);
+				t += hi;
+			}
+			mpz_set(result, t.get_mpz_t());
+		}
+		//2^L - 1 is 0
+		mpz_class m;
+		mpz_ui_pow_ui(m.get_mpz_t(), 2, L);
+		m -= 1;
+		if (mpz_cmp(result, m.get_mpz_t()) == 0)
+		{
+			mpz_set_ui(result, 0);
+		}
+		return L;
+	}
+
+	void Middle_product_pair(mpz_ptr result0, mpz_ptr result1, mpz_srcptr y, mpz_srcptr x0, mpz_srcptr x1, mp_bitcnt_t shift0, mp_bitcnt_t shift1, mp_bitcnt_t precision)
+	{
+		mpz_class t;
+		Multiply(t.get_mpz_t(), y, x0);
+		mpz_tdiv_r_2exp(t.get_mpz_t(), t.get_mpz_t(), precision);
+		mpz_tdiv_q_2exp(result0, t.get_mpz_t(), shift0);
+		Multiply(t.get_mpz_t(), y, x1);
+		mpz_tdiv_r_2exp(t.get_mpz_t(), t.get_mpz_t(), precision);
+		mpz_tdiv_q_2exp(result1, t.get_mpz_t(), shift1);
+	}
+
+private:
+	uint64_t *da = nullptr, *db = nullptr, *dout = nullptr;
+	size_t cap_a = 0, cap_b = 0, cap_out = 0;
+
+	//result = |a| |b| (linear), or modulo 2^(64 2^n) - 1 (cyclic), on the GPU; false if the product is small or beyond the engine.
+	bool Gpu_product(mpz_ptr result, mpz_srcptr a, size_t na, mpz_srcptr b, size_t nb, bool cyclic, int n)
+	{
+		if (!cyclic)
+		{
+			n = big_log(na + nb);
+		}
+		if (n < BIG_NTT_MIN_LOG || na < 256 || nb < 256)
+		{
+			return false;
+		}
+		Big_engine& g = big_engine();
+		std::lock_guard<std::mutex> guard(g.lock);
+		if (n > g.nF && !g.Reserve(n))
+		{
+			return false;
+		}
+		const size_t nout = cyclic ? ((size_t)1 << n) : na + nb;
+		reserve(da, cap_a, na);
+		reserve(db, cap_b, nb);
+		reserve(dout, cap_out, nout);
+		CUDA_CHECK(cudaMemcpy(da, a->_mp_d, na * sizeof(uint64_t), cudaMemcpyHostToDevice));
+		CUDA_CHECK(cudaMemcpy(db, b->_mp_d, nb * sizeof(uint64_t), cudaMemcpyHostToDevice));
+		g.E.fwd(db, (long)nb, bigntt::NOF, n, g.T, cudaStreamPerThread);
+		g.E.mul(da, (long)na, bigntt::NOF, g.T, n, dout, (long)nout, cyclic, cudaStreamPerThread);
+		CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+		if (result->_mp_alloc < (int)nout + 1)
+		{
+			mpz_realloc2(result, (nout + 1) * GMP_LIMB_BITS);
+		}
+		CUDA_CHECK(cudaMemcpy(result->_mp_d, dout, nout * sizeof(uint64_t), cudaMemcpyDeviceToHost));
+		size_t m = nout;
+		while (m > 0 && result->_mp_d[m - 1] == 0)
+		{
+			m--;
+		}
+		result->_mp_size = (int)m;
+		return true;
+	}
+};
+
+//The scaled remainder tree over the roots of a group (its leaves), with more guard bits, and the fractions of its leaves.
+class Super_tree : public Cpu_tree_backend
+{
+public:
+	Super_tree(int levels, mp_bitcnt_t g) : Cpu_tree_backend(new Big_tree_products, levels, 64, false)
+	{
+		guard = g;
+	}
+
+	//The fraction of leaf i scaled by 2^(bits(N_i) + guard), after Scaled_root and Remainder_tree, as in Leaf_cofactors.
+	void Leaf_fraction(int leaf, mpz_ptr out)
+	{
+		const int i = first_leaf + leaf;
+		const int parent = (i - 1) / 2;
+		const int sibling = (i % 2 == 1) ? i + 1 : i - 1;
+		products->Multiply(out, node[parent].get_mpz_t(), node[sibling].get_mpz_t());
+		mpz_tdiv_r_2exp(out, out, node_bits[parent] + guard);
+		mpz_tdiv_q_2exp(out, out, node_bits[parent] - node_bits[i]);
+	}
+};
+
+class Root_service_impl : public Root_service
+{
+public:
+	Root_service_impl(const std::vector<mpz_class>& coefficients, mpz_srcptr prime_product, int levels, mp_bitcnt_t guard, int group, int threads,
+		Tree_backend* builder)
+		: coefficients(coefficients), guard(guard), group(std::max(1, group)), builder(builder)
+	{
+		(void)levels;
+		mpz_set(P.get_mpz_t(), prime_product);
+		if (builder != NULL)
+		{
+			workers.emplace_back([this] { Root_worker(true); });
+		}
+		for (int i = 0; i < ((builder != NULL) ? threads : std::max(1, threads)); i++)
+		{
+			workers.emplace_back([this] { Root_worker(false); });
+		}
+		const char* st = getenv("NFS_SUPER_THREADS");
+		const int super_threads = std::max(1, std::min(4, (st != NULL) ? atoi(st) : 1));
+		for (int i = 0; i < super_threads; i++)
+		{
+			supers.emplace_back([this] { Super_worker(); });
+		}
+	}
+
+	~Root_service_impl()
+	{
+		fprintf(stderr, "superroot: %lld batches; roots %.1f s (CPU, all threads), trees over the roots %.1f s (GPU thread), the check waited %.1f s for fractions\n",
+			next_ticket, root_seconds, super_seconds, wait_seconds);
+		{
+			std::lock_guard<std::mutex> l(m);
+			stopping = true;
+		}
+		cv.notify_all();
+		for (std::thread& t : workers)
+		{
+			t.join();
+		}
+		for (std::thread& t : supers)
+		{
+			t.join();
+		}
+		delete builder;
+	}
+
+	long long Submit(const long long* a, const long long* b, int count)
+	{
+		std::unique_ptr<Job> j(new Job);
+		j->a.assign(a, a + count);
+		j->b.assign(b, b + count);
+		std::lock_guard<std::mutex> l(m);
+		const long long t = next_ticket++;
+		jobs[t] = std::move(j);
+		root_queue.push_back(t);
+		cv.notify_all();
+		return t;
+	}
+
+	void Flush()
+	{
+		std::lock_guard<std::mutex> l(m);
+		flushed = true;
+		cv.notify_all();
+	}
+
+	void Fraction(long long ticket, mpz_class& fraction, mpz_class& root)
+	{
+		const auto t0 = std::chrono::steady_clock::now();
+		std::unique_lock<std::mutex> l(m);
+		cv.wait(l, [&] { return jobs.count(ticket) && jobs[ticket]->fraction_done; });
+		wait_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+		Job& j = *jobs[ticket];
+		mpz_swap(fraction.get_mpz_t(), j.fraction.get_mpz_t());
+		mpz_swap(root.get_mpz_t(), j.root.get_mpz_t());
+		jobs.erase(ticket);
+	}
+
+private:
+	struct Job
+	{
+		std::vector<long long> a, b;
+		mpz_class root, fraction;
+		bool root_done = false, fraction_done = false;
+	};
+	std::vector<mpz_class> coefficients;
+	mpz_class P;
+	mp_bitcnt_t guard;
+	int group;
+	std::mutex m;
+	std::condition_variable cv;
+	std::map<long long, std::unique_ptr<Job>> jobs;
+	std::deque<long long> root_queue;
+	long long next_ticket = 0, group_start = 0;
+	bool flushed = false, stopping = false;
+	double root_seconds = 0, super_seconds = 0, wait_seconds = 0;
+	std::vector<std::thread> workers, supers;
+	Tree_backend* builder; //for the roots on the GPU (owned), or NULL
+
+	//|F(a, b)| for each pair (0 is 1, as the trees have it), and their product: the root of the batch's product tree.
+	void Compute_root(Job& j)
+	{
+		const size_t count = j.a.size();
+		std::vector<mpz_class> v(std::max<size_t>(1, count));
+		const int d = (int)coefficients.size() - 1;
+		mpz_class bp;
+		for (size_t i = 0; i < count; i++)
+		{
+			mpz_ptr x = v[i].get_mpz_t();
+			mpz_set(x, coefficients[d].get_mpz_t());
+			mpz_set_ui(bp.get_mpz_t(), 1);
+			for (int k = d - 1; k >= 0; k--)
+			{
+				mpz_mul_si(x, x, (long)j.a[i]);
+				mpz_mul_si(bp.get_mpz_t(), bp.get_mpz_t(), (long)j.b[i]);
+				if (mpz_sgn(coefficients[k].get_mpz_t()) != 0)
+				{
+					mpz_addmul(x, coefficients[k].get_mpz_t(), bp.get_mpz_t());
+				}
+			}
+			mpz_abs(x, x);
+			if (mpz_sgn(x) == 0)
+			{
+				mpz_set_ui(x, 1);
+			}
+		}
+		if (count == 0)
+		{
+			v[0] = 1;
+		}
+		for (size_t n = std::max<size_t>(1, count); n > 1; n = (n + 1) / 2)
+		{
+			for (size_t i = 0; 2 * i < n; i++)
+			{
+				if (2 * i + 1 < n)
+				{
+					mpz_mul(v[i].get_mpz_t(), v[2 * i].get_mpz_t(), v[2 * i + 1].get_mpz_t());
+				}
+				else if (i != 2 * i)
+				{
+					mpz_swap(v[i].get_mpz_t(), v[2 * i].get_mpz_t());
+				}
+			}
+		}
+		mpz_swap(j.root.get_mpz_t(), v[0].get_mpz_t());
+	}
+
+	//On the GPU (gpu: with builder, whose product tree gives the same root as the batch's tree) or on the CPU (Compute_root).
+	void Root_worker(bool gpu)
+	{
+		if (gpu)
+		{
+			gpu_start();
+		}
+		for (;;)
+		{
+			long long t;
+			Job* j;
+			{
+				std::unique_lock<std::mutex> l(m);
+				cv.wait(l, [&] { return stopping || !root_queue.empty(); });
+				if (stopping)
+				{
+					return;
+				}
+				t = root_queue.front();
+				root_queue.pop_front();
+				j = jobs[t].get();
+			}
+			const auto t0 = std::chrono::steady_clock::now();
+			if (gpu && builder->Set_leaf_pairs(j->a.data(), j->b.data(), (int)j->a.size()))
+			{
+				builder->Build_product_tree();
+				builder->Root_value(j->root.get_mpz_t());
+			}
+			else
+			{
+				Compute_root(*j);
+			}
+			const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+			{
+				std::lock_guard<std::mutex> l(m);
+				root_seconds += dt;
+				j->root_done = true;
+				std::vector<long long>().swap(j->a);
+				std::vector<long long>().swap(j->b);
+			}
+			cv.notify_all();
+		}
+	}
+
+	//The groups in order: K batches, or fewer at the end (after Flush), once all their roots are there.
+	void Super_worker()
+	{
+		gpu_start(); //this thread's GPU is the one chosen with -gpu, not device 0
+		std::unique_ptr<Gpu_super> gpu_super; //of this thread
+		for (;;)
+		{
+			long long first, count;
+			std::vector<Job*> g;
+			{
+				std::unique_lock<std::mutex> l(m);
+				cv.wait(l, [&]
+				{
+					if (stopping)
+					{
+						return true;
+					}
+					const long long available = next_ticket - group_start;
+					if (available <= 0 || (available < group && !flushed))
+					{
+						return false;
+					}
+					const long long n = std::min<long long>(group, available);
+					for (long long t = group_start; t < group_start + n; t++)
+					{
+						if (!jobs.count(t) || !jobs[t]->root_done)
+						{
+							return false;
+						}
+					}
+					return true;
+				});
+				if (stopping)
+				{
+					return;
+				}
+				first = group_start;
+				count = std::min<long long>(group, next_ticket - group_start);
+				for (long long t = first; t < first + count; t++)
+				{
+					g.push_back(jobs[t].get());
+				}
+				group_start = first + count; //claimed: another Super_worker takes the next group
+			}
+			int leaves = 2, levels = 2;
+			while (leaves < (int)count)
+			{
+				leaves *= 2;
+				levels++;
+			}
+			std::vector<mpz_class> fractions;
+			const auto super_t0 = std::chrono::steady_clock::now();
+			{
+				std::vector<const mpz_class*> roots;
+				for (int i = 0; i < (int)count; i++)
+				{
+					roots.push_back(&g[i]->root);
+				}
+				if (!gpu_super)
+				{
+					gpu_super.reset(new Gpu_super);
+				}
+
+				//The sizes in bits of the numbers on the GPU are 32-bit counts (Gpu_ntt::Size), and the root step handles numbers of
+				//up to twice the root: a tree over roots of more than SUPER_MAX_BITS in all is split into trees of fewer roots. Also
+				//below the prime product: a product of roots larger than it took the root step's path for a root much larger than
+				//the prime product (root_truncation), whose fractions lost relations here (alim 9e8 and 1.5e9 for x^5 with 21 levels:
+				//8 to 9 % of them), and much more memory; and a tree over roots does not pay there.
+				const mp_bitcnt_t p_bits = mpz_sizeinbase(P.get_mpz_t(), 2);
+				const mp_bitcnt_t max_bits = std::min<mp_bitcnt_t>(SUPER_MAX_BITS, (p_bits > 65536) ? p_bits - 65536 : 1);
+				size_t first_root = 0;
+				while (first_root < roots.size())
+				{
+					size_t end = first_root;
+					mp_bitcnt_t sum = 0;
+					while (end < roots.size() && (end == first_root || sum + mpz_sizeinbase(roots[end]->get_mpz_t(), 2) < max_bits))
+					{
+						sum += mpz_sizeinbase(roots[end]->get_mpz_t(), 2);
+						end++;
+					}
+					std::vector<const mpz_class*> part(roots.begin() + first_root, roots.begin() + end);
+					std::vector<mpz_class> part_fractions;
+					gpu_super->Fractions(part, P.get_mpz_t(), guard, part_fractions);
+					for (mpz_class& f : part_fractions)
+					{
+						fractions.emplace_back();
+						mpz_swap(fractions.back().get_mpz_t(), f.get_mpz_t());
+					}
+					first_root = end;
+				}
+			}
+			{
+				std::lock_guard<std::mutex> l(m);
+				super_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - super_t0).count();
+				for (int i = 0; i < count; i++)
+				{
+					mpz_swap(g[i]->fraction.get_mpz_t(), fractions[i].get_mpz_t());
+					g[i]->fraction_done = true;
+				}
+			}
+			cv.notify_all();
+		}
+	}
+};
+}
+
+Root_service* create_root_service(const std::vector<mpz_class>& coefficients, mpz_srcptr prime_product, int levels, mp_bitcnt_t guard, int group,
+	int threads, Tree_backend* builder)
+{
+	gpu_start();
+	return new Root_service_impl(coefficients, prime_product, levels, guard, group, threads, builder);
 }

@@ -60,6 +60,20 @@ public:
 	virtual void Scaled_root(mpz_srcptr prime_product) = 0;
 	virtual void Remainder_tree() = 0;
 
+	//The root X of the product tree, after Build_product_tree (false if the backend cannot give it).
+	virtual bool Root_value(mpz_ptr root) { return false; }
+	//Whether the root is the number root: its size and its lowest and highest ROOT_MATCH_LIMBS limbs (a batch filled with other
+	//relations has a root of other bits altogether), without copying all of it. By default from Root_value.
+	virtual bool Root_matches(mpz_srcptr root)
+	{
+		mpz_class x;
+		return Root_value(x.get_mpz_t()) && mpz_cmp(x.get_mpz_t(), root) == 0;
+	}
+	//Instead of Scaled_root: the fraction floor((P mod X) 2^(bits(X) + guard) / X), or one less, computed elsewhere (a Root_service).
+	virtual bool Set_root_fraction(mpz_srcptr fraction) { return false; }
+	//Only the root of the product tree is needed (a Root_service's tree): the transforms of the nodes are not kept.
+	virtual void Set_root_only(bool only) {}
+
 	//The cofactor N_i / gcd(N_i, (P mod N_i)^(2^MAX_SQUARINGS_IN_CHECK)) of every leaf, which Leaf_cofactor then gives: the part of
 	//N_i without the primes of P (that occur to at most the power 2^MAX_SQUARINGS_IN_CHECK), 1 if N_i is smooth. The leaves are
 	//unchanged.
@@ -132,10 +146,45 @@ Tree_backend* create_tree_backend(tree_backend_kind kind, int levels, int max_bi
 #define GPU_MIN_TREE_LEVELS 17 //the smallest tree on the GPU (if treelevels allows it)
 int default_pipeline(tree_backend_kind kind, int levels, int max_bits_in_input, bool report = true, double gpu_reserve_bytes = 0);
 
+//What the batches in progress need of the GPU besides their trees, for a large prime product (see Batch_smooth): fixed bytes (its
+//copy on the GPU, its reduction for superroot and the tree that builds the roots), extra bytes per batch (the reduction of the
+//prime product by a batch's own root without superroot), the bytes per bit of the leaves of a tree, and the most batches.
+struct Gpu_plan_memory
+{
+	double reserve = 0;
+	double fixed = 0;
+	double slot_extra = 0;
+	double bytes_per_bit = 26.0;
+	int max_slots = GPU_MAX_PIPELINE;
+	bool keep_headroom = false; //leave 30 % of the free memory as without a large prime product (for a second stage)
+};
+int default_pipeline(tree_backend_kind kind, int levels, int max_bits_in_input, bool report, const Gpu_plan_memory& memory);
+//How many batches with trees of this size fit in the GPU's free memory (0 if not one; any number for the CPU).
+int trees_that_fit(tree_backend_kind kind, int levels, int max_bits_in_input, const Gpu_plan_memory& memory);
+
+//The roots of the scaled remainder trees of the batches, computed ahead of the batches ("superroot: K" in the polynomial file): the
+//root X_i of each batch's product tree is computed on the CPU (MPIR, by threads of the service, from the pairs given to Submit), and
+//the prime product P is reduced once for each group of K batches, by a scaled remainder tree over their roots (on the GPU, with the
+//large NTT): its leaves get the fractions (P mod X_i) / X_i that the batches' trees then start from (Set_root_fraction), instead of
+//each batch reducing all of P modulo its own root. Fraction waits for the group of the batch (Flush completes the last group).
+class Root_service
+{
+public:
+	virtual ~Root_service() {}
+	virtual long long Submit(const long long* a, const long long* b, int count) = 0;
+	virtual void Flush() = 0;
+	virtual void Fraction(long long ticket, mpz_class& fraction, mpz_class& root) = 0;
+};
+
 #ifdef NFS_GPU
 //Use GPU number device (from 0) for the gpu backend. Returns false, after saying why, if there is no such CUDA GPU, or if it is
 //older than compute capability 7.5. Call it before anything else uses the GPU; otherwise GPU 0 is used.
 bool gpu_init(int device);
+
+//coefficients: the polynomial of the checked side (from c_0); levels and guard: of the batches' trees; group: K; threads: for the roots.
+//builder: a GPU tree for the roots (Set_root_only, with the leaf polynomial set; the service owns it), or NULL for roots on the CPU only.
+Root_service* create_root_service(const std::vector<mpz_class>& coefficients, mpz_srcptr prime_product, int levels, mp_bitcnt_t guard, int group,
+	int threads, Tree_backend* builder);
 #endif
 
 //The large products of the tree computations on the CPU.
@@ -200,6 +249,8 @@ public:
 	void Remainder_tree();
 	void Leaf_cofactors();
 	mpz_class* Leaf_cofactor(int index);
+	bool Root_value(mpz_ptr root);
+	bool Set_root_fraction(mpz_srcptr fraction);
 
 protected:
 	//The products of the nodes at a depth from their children, and the fractions of the nodes at a depth from their parents'.

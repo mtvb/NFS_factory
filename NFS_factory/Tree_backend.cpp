@@ -155,7 +155,8 @@ private:
 #ifdef NFS_GPU
 Tree_backend* create_gpu_tree_backend(int levels, int max_bits_in_input); //Gpu_tree_backend.cu
 Other_side_factoring* create_gpu_other_side_factoring(const std::vector<mpz_class>& coefficients); //Gpu_tree_backend.cu
-int gpu_pipeline(int levels, int max_bits_in_input, bool report, double reserve_bytes); //Gpu_tree_backend.cu
+int gpu_pipeline(int levels, int max_bits_in_input, bool report, const Gpu_plan_memory& memory); //Gpu_tree_backend.cu
+int gpu_trees_that_fit(int levels, int max_bits_in_input, const Gpu_plan_memory& memory); //Gpu_tree_backend.cu
 #endif
 
 //The physical memory that is free, in bytes (0 if unknown).
@@ -173,12 +174,37 @@ static double free_host_memory()
 
 int default_pipeline(tree_backend_kind kind, int levels, int max_bits_in_input, bool report, double gpu_reserve_bytes)
 {
+	Gpu_plan_memory memory;
+	memory.reserve = gpu_reserve_bytes;
+	return default_pipeline(kind, levels, max_bits_in_input, report, memory);
+}
+
+int trees_that_fit(tree_backend_kind kind, int levels, int max_bits_in_input, const Gpu_plan_memory& memory)
+{
+#ifdef NFS_GPU
+	if (kind == TREE_BACKEND_GPU)
+	{
+		return gpu_trees_that_fit(levels, max_bits_in_input, memory);
+	}
+#else
+	(void)kind;
+	(void)levels;
+	(void)max_bits_in_input;
+	(void)memory;
+#endif
+	return 1 << 20;
+}
+
+int default_pipeline(tree_backend_kind kind, int levels, int max_bits_in_input, bool report, const Gpu_plan_memory& memory)
+{
 	int slots = 1;
 #ifdef NFS_GPU
 	if (kind == TREE_BACKEND_GPU)
 	{
-		slots = gpu_pipeline(levels, max_bits_in_input, report, gpu_reserve_bytes);
+		slots = gpu_pipeline(levels, max_bits_in_input, report, memory);
 	}
+#else
+	(void)memory;
 #endif
 	//A batch in progress takes about 420 bytes per relation on the host (its relation, the saved factor list, the leaf and
 	//its cofactor), and more for larger leaves.
@@ -265,6 +291,18 @@ mpz_class* Cpu_tree_backend::Leaf(int index)
 mpz_class* Cpu_tree_backend::Leaf_cofactor(int index)
 {
 	return &cofactor[index];
+}
+
+bool Cpu_tree_backend::Root_value(mpz_ptr root)
+{
+	mpz_set(root, node[0].get_mpz_t());
+	return true;
+}
+
+bool Cpu_tree_backend::Set_root_fraction(mpz_srcptr fraction)
+{
+	mpz_set(node[0].get_mpz_t(), fraction);
+	return true;
 }
 
 mp_bitcnt_t Cpu_tree_backend::Build_product_tree()

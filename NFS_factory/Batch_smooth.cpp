@@ -27,7 +27,7 @@ using namespace std;
 static void append_prime(string& list, unsigned long long prime);
 
 //Initialize the batch smoothness class
-Batch_smooth::Batch_smooth(long long fblim, int lbp, int mfb, int max_bits_in_input, string filename, Polynomial* input_poly, int batch_checking_side, int print_limit, Polynomial* other_side_poly, bool rebuild_other_side, int max_tree_levels, tree_backend_kind backend, bool three_lp_stage, int pipeline, int tree_threads)
+Batch_smooth::Batch_smooth(long long fblim, int lbp, int mfb, int max_bits_in_input, string filename, Polynomial* input_poly, int batch_checking_side, int print_limit, Polynomial* other_side_poly, bool rebuild_other_side, int max_tree_levels, tree_backend_kind backend, bool three_lp_stage, int pipeline, int tree_threads, int super_root, bool second_stage_later)
 {
 	long long max_prime_limit = 1LL << lbp;
 
@@ -118,17 +118,87 @@ Batch_smooth::Batch_smooth(long long fblim, int lbp, int mfb, int max_bits_in_in
 	//35, 39 and 42 million relations per second with 19, 20 and 21 levels (the root 2.4, 4.8 and 9.6 times the prime product),
 	//with 12, 12 and 6 batches in progress, and as fast with 4; for x^7 - 30 on the rational side (36 Mbit): 45, 49 and 47 with
 	//20, 21 and 22 levels.
+	//The memory of the GPU besides the trees, for a large prime product (Gpu_plan_memory), measured with alim 2^32 - 1 (5 Gbit) and
+	//down to 9e8 on an RTX 5090 and 4090: without superroot, each batch reduces the prime product by its root (about 6 times the
+	//prime product's bytes for it, and 6.5 times once); with superroot, its copy and its reductions by the products of the roots of
+	//a group (up to 2^31 bits and below the prime product, see Super_worker: about 4.5 times the prime product's bytes and 28 times
+	//those of such a product; measured 3.8 and 26.3), and the tree that builds the roots; the batches' trees are a little smaller.
+	const double prime_bytes = (double)mpz_sizeinbase(prime_product->get_mpz_t(), 2) / 8;
+	if (backend == TREE_BACKEND_GPU && !three_lp_stage)
+	{
+		super_group = (super_root > 0) ? super_root : ((super_root < 0 && 8 * prime_bytes >= SUPER_AUTO_MIN_BITS) ? SUPER_AUTO_GROUP : 0);
+	}
+	auto plan_memory = [&](int levels) -> Gpu_plan_memory
+	{
+		Gpu_plan_memory m;
+		m.reserve = gpu_reserve;
+		m.keep_headroom = second_stage_later;
+		if (super_group > 0)
+		{
+			const double leaves = (double)((size_t)1 << (levels - 1));
+			m.bytes_per_bit = 22.0;
+			const double builder = (m.bytes_per_bit * max_bits_in_input + 150.0) * leaves + 64e6;
+			const double group_bytes = std::min(std::min((double)super_group * max_bits_in_input * leaves, SUPER_GROUP_MAX_BITS), 8 * prime_bytes) / 8;
+			m.fixed = 4.5 * prime_bytes + 28.0 * group_bytes + builder;
+			m.max_slots = std::max(1, std::min(GPU_MAX_PIPELINE, SUPER_MAX_PIPELINE));
+		}
+		else
+		{
+			m.fixed = 6.5 * prime_bytes;
+			m.slot_extra = 6.0 * prime_bytes;
+		}
+		return m;
+	};
 	for (int extra = 0; extra < 4; extra++)
 	{
 		const bool root_fits = ((unsigned long long)max_bits_in_input << tree_size) + 4096 <= ((unsigned long long)NTT_MAX_COEFFICIENT_BITS << NTT_MAX_LOG_LENGTH);
 		if (backend == TREE_BACKEND_GPU && !three_lp_stage && pipeline <= 0 && tree_size + 1 <= tree_cap && root_fits &&
-			default_pipeline(backend, tree_size + 1, max_bits_in_input, false, gpu_reserve) >= GPU_GOOD_PIPELINE)
+			trees_that_fit(backend, tree_size + 1, max_bits_in_input, plan_memory(tree_size + 1)) >= GPU_GOOD_PIPELINE)
 		{
 			tree_size++;
 		}
 	}
+	const int wanted_size = tree_size;
 	tree_size = min(tree_cap, tree_size);  // Force the remainder tree to not be too big to save memory.
 	tree_size = max(2, tree_size); // The remainder tree needs at least one level above the relations.
+	//Without treelevels and superroot, a prime product of more than twice the root of MAX_TREE_LEVELS levels gets one level more
+	//if two batches of it fit (alim 9e8, x^5, RTX 5090: 38 s for 500M relations with 22 levels and 2 batches, 50 s with 21 and 4).
+	if (backend == TREE_BACKEND_GPU && !three_lp_stage && pipeline <= 0 && max_tree_levels <= 0 && super_group == 0 &&
+		tree_size == MAX_TREE_LEVELS && wanted_size > MAX_TREE_LEVELS &&
+		((unsigned long long)max_bits_in_input << (MAX_TREE_LEVELS + 1)) + 4096 <= ((unsigned long long)NTT_MAX_COEFFICIENT_BITS << NTT_MAX_LOG_LENGTH) &&
+		trees_that_fit(backend, MAX_TREE_LEVELS + 1, max_bits_in_input, plan_memory(MAX_TREE_LEVELS + 1)) >= 2)
+	{
+		tree_size = MAX_TREE_LEVELS + 1;
+	}
+	//With the batches in progress left to the check: smaller trees while too few fit, SUPER_GOOD_PIPELINE with superroot (without
+	//it, at least one); superroot is given up if not one fits even with the smallest tree.
+	if (backend == TREE_BACKEND_GPU && !three_lp_stage && pipeline <= 0)
+	{
+		const int largest = tree_size;
+		if (super_group > 0)
+		{
+			while (tree_size > GPU_MIN_TREE_LEVELS && trees_that_fit(backend, tree_size, max_bits_in_input, plan_memory(tree_size)) < SUPER_GOOD_PIPELINE)
+			{
+				tree_size--;
+			}
+			if (trees_that_fit(backend, tree_size, max_bits_in_input, plan_memory(tree_size)) < 1)
+			{
+				console_message("superroot: the GPU has too little memory for it.");
+				super_group = 0;
+				tree_size = largest;
+			}
+		}
+		while (tree_size > GPU_MIN_TREE_LEVELS && trees_that_fit(backend, tree_size, max_bits_in_input, plan_memory(tree_size)) < 1)
+		{
+			tree_size--;
+		}
+	}
+	//A tree over roots needs a prime product larger than the roots under it (see Root_service_impl::Super_worker).
+	if (super_group > 0 && 8 * prime_bytes < 2.0 * max_bits_in_input * (double)((size_t)1 << (tree_size - 1)))
+	{
+		console_message("superroot: the prime product is too small for it.");
+		super_group = 0;
+	}
 
 	max_entries_before_check = 1 << (tree_size - 1);
 	save_filename = filename;
@@ -147,7 +217,7 @@ Batch_smooth::Batch_smooth(long long fblim, int lbp, int mfb, int max_bits_in_in
 	num_relations_per_batch = max_entries_before_check;
 	if (pipeline <= 0)
 	{
-		pipeline = three_lp_stage ? 1 : default_pipeline(backend, tree_size, max_bits_in_input, true, gpu_reserve);
+		pipeline = three_lp_stage ? 1 : default_pipeline(backend, tree_size, max_bits_in_input, true, plan_memory(tree_size));
 	}
 	pipelined = pipeline > 1 && !three_lp_stage;
 	const int num_slots = pipelined ? pipeline : 1;
@@ -208,6 +278,7 @@ Batch_smooth::Batch_smooth(long long fblim, int lbp, int mfb, int max_bits_in_in
 		other_factoring = create_other_side_factoring(backend, coefficients);
 	}
 	backend_kind = backend;
+	slot_max_bits = max_bits_in_input;
 	writer = this;
 	writer_busy = false;
 	writer_stopping = false;
@@ -968,7 +1039,26 @@ void Batch_smooth::Run_trees(Batch_slot& s)
 	s.root_bits = s.tree->Build_product_tree();
 	t = profile_add(profile, PROF_PRODUCT_TREE, t);
 
-	s.tree->Scaled_root(prime_product->get_mpz_t());
+	//The fraction of the root from the Root_service, if it was computed for the root of this tree (it always is, unless the batch was
+	//filled differently from the pairs given to the service); otherwise from the prime product here.
+	bool root_set = false;
+	if (s.has_fraction)
+	{
+		s.has_fraction = false;
+		if (s.tree->Root_matches(s.expected_root.get_mpz_t()) && s.tree->Set_root_fraction(s.root_fraction.get_mpz_t()))
+		{
+			root_set = true;
+			roots_given++;
+		}
+		else if (roots_mismatched++ == 0)
+		{
+			console_message("superroot: the root of a batch is not the one its fraction was computed for; such batches reduce the prime product themselves.");
+		}
+	}
+	if (!root_set)
+	{
+		s.tree->Scaled_root(prime_product->get_mpz_t());
+	}
 	t = profile_add(profile, PROF_ROOT, t);
 
 	s.tree->Remainder_tree();
@@ -2340,4 +2430,50 @@ long long Batch_smooth::Get_num_relations_checked()
 long long Batch_smooth::Get_num_relations_found()
 {
 	return num_relations_found + ((second_stage != NULL) ? second_stage->Get_num_relations_found() : 0);
-}
+}
+
+Root_service* Batch_smooth::Make_root_service(int group, int threads)
+{
+#ifdef NFS_GPU
+	if (backend_kind != TREE_BACKEND_GPU || three_lp_stage || poly == NULL)
+	{
+		return NULL;
+	}
+	std::vector<mpz_class> coefficients;
+	for (int i = 0; i <= poly->get_degree(); i++)
+	{
+		coefficients.push_back(poly->get_coefficient((uint8)i));
+	}
+	//The roots on the GPU with a tree of the batches' size that keeps no transforms, if it can compute the polynomial values (as the
+	//batches' trees then do): the same leaves, so the same root. Otherwise on the CPU.
+	Tree_backend* builder = create_tree_backend(backend_kind, tree_size, slot_max_bits);
+	Leaf_check any = Leaf_check();
+	builder->Set_leaf_check(any);
+	if (!builder->Set_leaf_polynomial(coefficients) || !slots[0]->pairs_possible)
+	{
+		delete builder;
+		builder = NULL;
+	}
+	else
+	{
+		builder->Set_root_only(true);
+	}
+	if (builder == NULL && threads <= 0)
+	{
+		threads = 32;
+	}
+	//The guard bits of the batches' trees (Cpu_tree_backend: levels + 2).
+	return create_root_service(coefficients, prime_product->get_mpz_t(), tree_size, (mp_bitcnt_t)tree_size + 2, group, threads, builder);
+#else
+	(void)group;
+	(void)threads;
+	return NULL;
+#endif
+}
+
+void Batch_smooth::Set_filling_fraction(mpz_srcptr fraction, mpz_srcptr root)
+{
+	filling->root_fraction = mpz_class(fraction);
+	filling->expected_root = mpz_class(root);
+	filling->has_fraction = true;
+}

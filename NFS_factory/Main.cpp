@@ -32,6 +32,7 @@ and the batch factorization code in CADO-NFS.
 #include <limits.h>
 #include <algorithm>
 #include <thread>
+#include <deque>
 #include <chrono>
 #include <iomanip>
 #include <omp.h>
@@ -83,6 +84,8 @@ struct nfs_parameters {
 	tree_backend_kind backend; // How the products of the trees are computed.
 	int pipeline; // Batches in progress at once (see Batch_smooth). 0 means the default: on the GPU from its free memory, otherwise 1.
 	int tree_threads; // Threads of the trees of a pipeline (see Batch_smooth). 0 means the default.
+	int super_root; // superroot: batches whose roots share one reduction of the prime product (Root_service); 0: off; -1 (default): chosen by the check (SUPER_AUTO_MIN_BITS).
+	int root_threads; // rootthreads: CPU threads that compute the roots for superroot (0: the default).
 };
 
 //Remove leading and trailing whitespace.
@@ -299,6 +302,21 @@ bool read_polynomial(string filename, nfs_parameters* params)
 					cout << "pipeline on line " << line_number << " of the polynomial file must be at least 1." << endl;
 					return false;
 				}
+			}
+			//superroot: K batches share one reduction of the prime product (see Root_service), on the GPU, for files of only a and b;
+			//0 turns it off. Without it, a large prime product gets it with groups of SUPER_AUTO_GROUP (see Batch_smooth).
+			else if (data == "superroot")
+			{
+				params->super_root = stoi(line);
+				if (params->super_root < 0)
+				{
+					cout << "superroot on line " << line_number << " of the polynomial file must be at least 0." << endl;
+					return false;
+				}
+			}
+			else if (data == "rootthreads")
+			{
+				params->root_threads = stoi(line);
 			}
 			//The threads of the trees of a pipeline.
 			else if (data == "trees")
@@ -1388,6 +1406,130 @@ read_result read_batch_from_ab_file(string filename, Batch_smooth* batch, nfs_pa
 		return READ_FAILED;
 	}
 
+	//superroot: the pairs are read ahead into batches, whose roots a Root_service computes (CPU threads) and whose groups share
+	//one reduction of the prime product (GPU); each batch is then given to the check with the fraction of its root. Only for one
+	//input file without maxrels, as a batch must hold exactly the pairs given to the service.
+	Root_service* service = NULL;
+	const int super_root = batch->Get_super_root(); //as planned (see main)
+	if (super_root > 0 && param->maxrels <= 0 && progress.files.size() == 1 && batch->Filling_entries() == 0)
+	{
+		const int threads = std::max(0, param->root_threads);
+		service = batch->Make_root_service(super_root, threads);
+		if (service != NULL)
+		{
+			console_message("superroot: groups of " + to_string(super_root) + " batches share a reduction of the prime product; roots on the GPU" +
+				(threads > 0 ? " and " + to_string(threads) + " CPU threads." : "."));
+		}
+	}
+	if (service != NULL)
+	{
+		struct Staged
+		{
+			long long ticket;
+			vector<long long> a, b;
+			long long records_end;
+		};
+		const size_t E = (size_t)batch->Get_batch_size();
+		const size_t lookahead = (size_t)std::max(3 * super_root, 2 * super_root + std::max(8, param->root_threads > 0 ? param->root_threads : 32));
+		deque<Staged> staged;
+		Staged current;
+		current.a.reserve(E);
+		current.b.reserve(E);
+		bool warned = false;
+		//Gives the front batch to the check: its fraction, then its pairs.
+		auto feed = [&]() -> bool
+		{
+			Staged& x = staged.front();
+			mpz_class fraction, root;
+			service->Fraction(x.ticket, fraction, root);
+			if (batch->Filling_entries() == 0)
+			{
+				batch->Set_filling_fraction(fraction.get_mpz_t(), root.get_mpz_t());
+			}
+			else if (!warned)
+			{
+				warned = true;
+				console_message("superroot: a batch did not start empty; it reduces the prime product itself.");
+			}
+			size_t fed = 0;
+			bool stop = false;
+			while (fed < x.a.size() && !stop)
+			{
+				long long *a_out, *b_out;
+				const size_t piece = std::min(x.a.size() - fed, (size_t)batch->Fill_room(a_out, b_out));
+				memcpy(a_out, x.a.data() + fed, piece * sizeof(long long));
+				memcpy(b_out, x.b.data() + fed, piece * sizeof(long long));
+				fed += piece;
+				progress.Adding(x.records_end);
+				batch->Fill_done((int)piece);
+				relation_num += (long long)piece;
+				stop = progress.Relations_added((int)piece, x.records_end, param);
+			}
+			staged.pop_front();
+			return stop;
+		};
+		while (!stopped && input.ensure(AB_RECORD_BYTES))
+		{
+			const size_t available = (input.filled - input.position) / AB_RECORD_BYTES;
+			const unsigned char* record = input.data.data() + input.position;
+			const long long maxa = param->maxa, maxb = param->maxb;
+			for (size_t i = 0; i < available && !stopped; i++, record += AB_RECORD_BYTES)
+			{
+				long long a;
+				unsigned int b;
+				memcpy(&a, record, sizeof(long long));
+				memcpy(&b, record + 8, sizeof(unsigned int));
+				records++;
+				input.position += AB_RECORD_BYTES;
+				//As relation_in_range.
+				if (!(a != LLONG_MIN && (a < 0 ? -a : a) <= maxa && b > 0 && (long long)b <= maxb))
+				{
+					skipped_relations++;
+					continue;
+				}
+				current.a.push_back(a);
+				current.b.push_back((long long)b);
+				if (current.a.size() == E)
+				{
+					current.records_end = records;
+					current.ticket = service->Submit(current.a.data(), current.b.data(), (int)E);
+					staged.push_back(std::move(current));
+					current = Staged();
+					current.a.reserve(E);
+					current.b.reserve(E);
+					while (staged.size() > lookahead && !stopped)
+					{
+						stopped = feed();
+					}
+				}
+			}
+		}
+		if (!stopped && !current.a.empty())
+		{
+			current.records_end = records;
+			current.ticket = service->Submit(current.a.data(), current.b.data(), (int)current.a.size());
+			staged.push_back(std::move(current));
+		}
+		service->Flush();
+		while (!staged.empty() && !stopped)
+		{
+			stopped = feed();
+		}
+		while (!staged.empty())
+		{
+			//Stopped (a target was reached): the rest is not checked, but its fractions are taken, so that the service can end.
+			mpz_class fraction, root;
+			service->Fraction(staged.front().ticket, fraction, root);
+			staged.pop_front();
+		}
+		delete service;
+		if (stopped)
+		{
+			//as below: the position is that of the batches given to the check
+		}
+	}
+	else
+	{
 	//The records in the buffer go straight into the batch being filled, in pieces of up to AB_PIECE_RECORDS (and no more than
 	//the batch has room for, or maxrels allows), after each of which the run can stop.
 	while (!stopped && input.ensure(AB_RECORD_BYTES))
@@ -1429,6 +1571,8 @@ read_result read_batch_from_ab_file(string filename, Batch_smooth* batch, nfs_pa
 				stopped = progress.Relations_added(added, records, param);
 			}
 		}
+	}
+
 	}
 
 	const bool partial = !stopped && input.filled > input.position;
@@ -1633,6 +1777,8 @@ int main(int argc, char* argv[])
 	param->save_3lp = false;
 	param->pipeline = 0;
 	param->tree_threads = 0;
+	param->super_root = -1;
+	param->root_threads = 0;
 #ifdef NFS_GPU
 	param->backend = TREE_BACKEND_GPU;
 #else
@@ -1798,7 +1944,10 @@ int main(int argc, char* argv[])
 	}
 	else
 	{
-		batch = new Batch_smooth(lim, lbp, mfb, tree_bits, outputfile, checked_poly, param->smoothness_checking_side, param->print_limit, other_poly, param->cado_format, param->tree_levels, param->backend, false, param->pipeline, (param->tree_threads > 0) ? param->tree_threads : (param->keys_only ? KEYS_TREE_THREADS : 0));
+		//superroot only for one file of only a and b (or standard input) read without maxrels (see read_batch_from_ab_file).
+		const bool super_possible = param->maxrels <= 0 && progress.files.size() == 1 && (ends_with(progress.files[0], ".ab") || progress.files[0] == "-");
+		batch = new Batch_smooth(lim, lbp, mfb, tree_bits, outputfile, checked_poly, param->smoothness_checking_side, param->print_limit, other_poly, param->cado_format, param->tree_levels, param->backend, false, param->pipeline, (param->tree_threads > 0) ? param->tree_threads : (param->keys_only ? KEYS_TREE_THREADS : 0),
+			super_possible ? param->super_root : 0, three_lp && !param->save_3lp);
 		if (param->keys_only)
 		{
 			batch->Set_keys_only();
